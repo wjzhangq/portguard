@@ -9,7 +9,10 @@ use portguard::plan::Plan;
 use std::process::Command;
 
 fn nft_list() -> String {
-    let o = Command::new("nft").args(["list", "table", "ip", "portguard"]).output().unwrap();
+    let o = Command::new("nft")
+        .args(["list", "table", "ip", "portguard"])
+        .output()
+        .unwrap();
     String::from_utf8_lossy(&o.stdout).into_owned()
 }
 
@@ -46,7 +49,10 @@ fn kernel_apply_diff_and_failure() {
 
     // A batch the kernel rejects must leave the live table untouched.
     let mut bad = portguard::backend::full_batch(&a, Utc::now());
-    bad.push(portguard::netlink::Msg::del_chain("portguard", "no_such_chain"));
+    bad.push(portguard::netlink::Msg::del_chain(
+        "portguard",
+        "no_such_chain",
+    ));
     let fd = portguard::netlink::open().unwrap();
     let (_, err) = portguard::netlink::send(&fd, &bad).unwrap();
     assert!(err.is_some());

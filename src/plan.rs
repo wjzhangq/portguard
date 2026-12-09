@@ -39,7 +39,11 @@ impl Plan {
     /// Entries already expired at `now` are left out.
     pub fn build(cfg: &Config, listening: &[u16], now: DateTime<Utc>) -> Result<Plan> {
         let mut ports = BTreeMap::new();
-        let all = cfg.ports.keys().chain(&cfg.protected_ports).chain(listening);
+        let all = cfg
+            .ports
+            .keys()
+            .chain(&cfg.protected_ports)
+            .chain(listening);
         for &port in all {
             if port == 0 || ports.contains_key(&port) {
                 continue;
@@ -52,15 +56,22 @@ impl Plan {
                 None => &[],
             };
             let mac_only = mode == Mode::Deny && pc.is_some_and(|p| p.mac_only);
-            let mut pp = PortPlan { mode, mac_only, ips: BTreeMap::new(), macs: BTreeMap::new() };
+            let mut pp = PortPlan {
+                mode,
+                mac_only,
+                ips: BTreeMap::new(),
+                macs: BTreeMap::new(),
+            };
             for r in rules {
                 if r.expires_at.is_some_and(|t| t <= now) {
                     continue;
                 }
-                let e = Entry { expires_at: r.expires_at };
+                let e = Entry {
+                    expires_at: r.expires_at,
+                };
                 if let Some(ip) = r.ip {
                     if let Some(other) = pp.ips.keys().find(|o| o.overlaps(&ip)) {
-                        bail!("ports.{port}: {ip} 与 {other} 地址范围重叠，nftables interval set 不允许重叠");
+                        bail!("ports.{port}: {ip} overlaps {other}, nftables interval sets do not allow overlaps");
                     }
                     pp.ips.insert(ip, e);
                 } else if let Some(mac) = r.mac {
@@ -76,9 +87,11 @@ impl Plan {
     /// only set elements differ.
     pub fn same_shape(&self, other: &Plan) -> bool {
         self.ports.len() == other.ports.len()
-            && self.ports.iter().zip(&other.ports).all(|((pa, a), (pb, b))| {
-                pa == pb && a.mode == b.mode && a.mac_only == b.mac_only
-            })
+            && self
+                .ports
+                .iter()
+                .zip(&other.ports)
+                .all(|((pa, a), (pb, b))| pa == pb && a.mode == b.mode && a.mac_only == b.mac_only)
     }
 
     /// Drop entries that expired by `now` (the kernel already removed them).
@@ -86,7 +99,8 @@ impl Plan {
         let mut p = self.clone();
         for pp in p.ports.values_mut() {
             pp.ips.retain(|_, e| e.expires_at.map_or(true, |t| t > now));
-            pp.macs.retain(|_, e| e.expires_at.map_or(true, |t| t > now));
+            pp.macs
+                .retain(|_, e| e.expires_at.map_or(true, |t| t > now));
         }
         p
     }
@@ -121,10 +135,16 @@ ports:
     fn build_ports_and_modes() {
         let (c, _) = parse(CFG, now()).unwrap();
         let p = Plan::build(&c, &[80, 3306, 0], now()).unwrap();
-        assert_eq!(p.ports.keys().copied().collect::<Vec<_>>(), vec![22, 80, 3306, 5900, 8080]);
+        assert_eq!(
+            p.ports.keys().copied().collect::<Vec<_>>(),
+            vec![22, 80, 3306, 5900, 8080]
+        );
         assert_eq!(p.ports[&22].mode, Mode::Allow);
         assert_eq!(p.ports[&80].mode, Mode::Monitor);
-        assert_eq!((p.ports[&3306].ips.len(), p.ports[&3306].macs.len()), (1, 1));
+        assert_eq!(
+            (p.ports[&3306].ips.len(), p.ports[&3306].macs.len()),
+            (1, 1)
+        );
         assert!(p.ports[&3306].has_ip_rule());
         assert!(!p.ports[&5900].has_ip_rule());
         assert_eq!(p.ports[&8080].ips.len(), 2);
@@ -135,7 +155,10 @@ ports:
         let (c, _) = parse(CFG, now()).unwrap();
         let p = Plan::build(&c, &[], now()).unwrap();
         let later: DateTime<Utc> = "2026-12-11T00:00:00Z".parse().unwrap();
-        assert_eq!(Plan::build(&c, &[], later).unwrap().ports[&8080].ips.len(), 1);
+        assert_eq!(
+            Plan::build(&c, &[], later).unwrap().ports[&8080].ips.len(),
+            1
+        );
         let pruned = p.without_expired(later);
         assert_eq!(pruned.ports[&8080].ips.len(), 1);
         assert!(p.same_shape(&pruned));
@@ -151,6 +174,6 @@ ports:
         let y = "ports: {80: {mode: deny, whitelist: [{ip: 10.0.0.0/24}, {ip: 10.0.0.5}]}}";
         let (c, _) = parse(y, now()).unwrap();
         let e = Plan::build(&c, &[], now()).unwrap_err().to_string();
-        assert!(e.contains("重叠"), "{e}");
+        assert!(e.contains("overlaps"), "{e}");
     }
 }

@@ -39,7 +39,7 @@ impl FromStr for Mode {
             "deny" => Ok(Mode::Deny),
             "allow" => Ok(Mode::Allow),
             "monitor" => Ok(Mode::Monitor),
-            _ => Err(format!("无效模式 {s:?}，可选 deny / allow / monitor")),
+            _ => Err(format!("invalid mode {s:?}, expected deny / allow / monitor")),
         }
     }
 }
@@ -62,7 +62,7 @@ impl fmt::Display for Mac {
 impl FromStr for Mac {
     type Err = String;
     fn from_str(s: &str) -> Result<Self, String> {
-        let err = || format!("无效 MAC 地址 {s:?}");
+        let err = || format!("invalid MAC address {s:?}");
         let parts: Vec<&str> = s.trim().split([':', '-']).collect();
         if parts.len() != 6 {
             return Err(err());
@@ -128,12 +128,13 @@ impl FromStr for Net {
     fn from_str(s: &str) -> Result<Self, String> {
         let s = s.trim();
         if s.contains(':') {
-            return Err(format!("{s:?} 不是 IPv4 地址，仅支持 IPv4"));
+            return Err(format!("{s:?} is not an IPv4 address, only IPv4 is supported"));
         }
         let net = if s.contains('/') {
-            s.parse::<Ipv4Net>().map_err(|_| format!("无效 IPv4 CIDR {s:?}"))?
+            s.parse::<Ipv4Net>()
+                .map_err(|_| format!("invalid IPv4 CIDR {s:?}"))?
         } else {
-            let ip: Ipv4Addr = s.parse().map_err(|_| format!("无效 IPv4 地址 {s:?}"))?;
+            let ip: Ipv4Addr = s.parse().map_err(|_| format!("invalid IPv4 address {s:?}"))?;
             Ipv4Net::new(ip, 32).unwrap()
         };
         Ok(Net(net.trunc()))

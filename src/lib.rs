@@ -5,6 +5,7 @@
 
 pub mod backend;
 pub mod config;
+pub mod install;
 pub mod netlink;
 pub mod plan;
 pub mod state;

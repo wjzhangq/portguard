@@ -83,20 +83,27 @@ struct RawRule {
 }
 
 pub fn sha256_hex(data: &[u8]) -> String {
-    Sha256::digest(data).iter().map(|b| format!("{b:02x}")).collect()
+    Sha256::digest(data)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
 }
 
 /// SHA-256 of the file currently on disk, for conflict detection.
 pub fn file_sha256(path: &Path) -> Result<String> {
-    let data = fs::read(path).with_context(|| format!("读取 {}", path.display()))?;
+    let data = fs::read(path).with_context(|| format!("read {}", path.display()))?;
     Ok(sha256_hex(&data))
 }
 
 pub fn load(path: &Path) -> Result<Loaded> {
-    let data = fs::read(path).with_context(|| format!("读取配置文件 {}", path.display()))?;
-    let text = std::str::from_utf8(&data).context("配置文件不是有效的 UTF-8")?;
+    let data = fs::read(path).with_context(|| format!("read config file {}", path.display()))?;
+    let text = std::str::from_utf8(&data).context("config file is not valid UTF-8")?;
     let (config, warnings) = parse(text, chrono::Utc::now())?;
-    Ok(Loaded { config, sha256: sha256_hex(&data), warnings })
+    Ok(Loaded {
+        config,
+        sha256: sha256_hex(&data),
+        warnings,
+    })
 }
 
 fn parse_mode(s: &str, at: &str) -> Result<Mode> {
@@ -113,23 +120,28 @@ fn parse_rule(raw: RawRule, at: &str, allow_expiry: bool) -> Result<Rule> {
         None => None,
     };
     if ip.is_some() == mac.is_some() {
-        bail!("{at}: 每个条目必须有且只有 ip 或 mac 之一");
+        bail!("{at}: each entry must have exactly one of ip or mac");
     }
     let expires_at = match raw.expires_at {
-        Some(_) if !allow_expiry => bail!("{at}: expires_at 仅黑名单可用"),
+        Some(_) if !allow_expiry => bail!("{at}: expires_at is only allowed in blacklist"),
         Some(s) => Some(
             chrono::DateTime::parse_from_rfc3339(&s)
-                .map_err(|e| anyhow!("{at}: 无效 RFC 3339 时间 {s:?}: {e}"))?
+                .map_err(|e| anyhow!("{at}: invalid RFC 3339 time {s:?}: {e}"))?
                 .with_timezone(&chrono::Utc),
         ),
         None => None,
     };
-    Ok(Rule { ip, mac, comment: raw.comment, expires_at })
+    Ok(Rule {
+        ip,
+        mac,
+        comment: raw.comment,
+        expires_at,
+    })
 }
 
 /// Parse and validate YAML text. `now` is used to drop expired blacklist entries.
 pub fn parse(text: &str, now: chrono::DateTime<chrono::Utc>) -> Result<(Config, Vec<String>)> {
-    let raw: RawConfig = serde_yaml::from_str(text).map_err(|e| anyhow!("YAML 解析失败: {e}"))?;
+    let raw: RawConfig = serde_yaml::from_str(text).map_err(|e| anyhow!("YAML parse error: {e}"))?;
     let mut warnings = Vec::new();
 
     let default_mode = match raw.default_mode.as_deref() {
@@ -138,7 +150,7 @@ pub fn parse(text: &str, now: chrono::DateTime<chrono::Utc>) -> Result<(Config, 
     };
     let log_level = raw.log_level.unwrap_or_else(|| "info".into());
     if !["trace", "debug", "info", "warn", "error"].contains(&log_level.as_str()) {
-        bail!("log_level: 无效值 {log_level:?}");
+        bail!("log_level: invalid value {log_level:?}");
     }
     let mut gateway_macs = Vec::new();
     for (i, s) in raw.gateway_macs.iter().enumerate() {
@@ -151,7 +163,7 @@ pub fn parse(text: &str, now: chrono::DateTime<chrono::Utc>) -> Result<(Config, 
     }
     if let Some(s) = rs.max_age {
         sample.max_age = humantime::Duration::from_str(&s)
-            .map_err(|e| anyhow!("sample.max_age: 无效时长 {s:?}: {e}"))?;
+            .map_err(|e| anyhow!("sample.max_age: invalid duration {s:?}: {e}"))?;
     }
     if let Some(r) = rs.rate {
         sample.rate = r;
@@ -162,10 +174,10 @@ pub fn parse(text: &str, now: chrono::DateTime<chrono::Utc>) -> Result<(Config, 
     for (port, rp) in raw.ports {
         let at = format!("ports.{port}");
         if port == 0 {
-            bail!("{at}: 端口号必须在 1-65535");
+            bail!("{at}: port must be in 1-65535");
         }
         if rp.whitelist.is_some() && rp.blacklist.is_some() {
-            bail!("{at}: 不能同时配置 whitelist 和 blacklist");
+            bail!("{at}: cannot have both whitelist and blacklist");
         }
         let mut mode = match rp.mode.as_deref() {
             Some(s) => Some(parse_mode(s, &format!("{at}.mode"))?),
@@ -173,16 +185,20 @@ pub fn parse(text: &str, now: chrono::DateTime<chrono::Utc>) -> Result<(Config, 
         };
         let effective = mode.unwrap_or(default_mode);
         if effective.uses_whitelist() && rp.blacklist.is_some() {
-            bail!("{at}: {effective} 模式只能配置 whitelist");
+            bail!("{at}: {effective} mode only allows whitelist");
         }
         if !effective.uses_whitelist() && rp.whitelist.is_some() {
-            bail!("{at}: {effective} 模式只能配置 blacklist");
+            bail!("{at}: {effective} mode only allows blacklist");
         }
-        let mut pc = PortConfig { mode, mac_only: rp.mac_only, ..Default::default() };
+        let mut pc = PortConfig {
+            mode,
+            mac_only: rp.mac_only,
+            ..Default::default()
+        };
         for (i, r) in rp.whitelist.unwrap_or_default().into_iter().enumerate() {
             let rule = parse_rule(r, &format!("{at}.whitelist[{}]", i + 1), false)?;
             if pc.mac_only && rule.is_ip() {
-                bail!("{at}.whitelist[{}]: mac_only 端口不能有 IP 规则", i + 1);
+                bail!("{at}.whitelist[{}]: mac_only port cannot have IP rules", i + 1);
             }
             if !pc.whitelist.iter().any(|x| x.value() == rule.value()) {
                 pc.whitelist.push(rule);
@@ -191,10 +207,10 @@ pub fn parse(text: &str, now: chrono::DateTime<chrono::Utc>) -> Result<(Config, 
         for (i, r) in rp.blacklist.unwrap_or_default().into_iter().enumerate() {
             let rule = parse_rule(r, &format!("{at}.blacklist[{}]", i + 1), true)?;
             if pc.mac_only && rule.is_ip() {
-                bail!("{at}.blacklist[{}]: mac_only 端口不能有 IP 规则", i + 1);
+                bail!("{at}.blacklist[{}]: mac_only port cannot have IP rules", i + 1);
             }
             if rule.expires_at.is_some_and(|t| t <= now) {
-                warnings.push(format!("{at}: 丢弃已过期黑名单 {}", rule.value()));
+                warnings.push(format!("{at}: dropped expired blacklist entry {}", rule.value()));
                 continue;
             }
             if !pc.blacklist.iter().any(|x| x.value() == rule.value()) {
@@ -202,16 +218,18 @@ pub fn parse(text: &str, now: chrono::DateTime<chrono::Utc>) -> Result<(Config, 
             }
         }
         if protected_ports.contains(&port) && effective != Mode::Allow {
-            warnings.push(format!("{at}: 受保护端口 mode 为 {effective}，已改回 allow"));
+            warnings.push(format!(
+                "{at}: protected port mode is {effective}, reset to allow"
+            ));
             if !pc.whitelist.is_empty() {
-                warnings.push(format!("{at}: 受保护端口的 whitelist 已丢弃"));
+                warnings.push(format!("{at}: whitelist of protected port dropped"));
                 pc.whitelist.clear();
             }
             mode = Some(Mode::Allow);
             pc.mode = mode;
         }
         if pc.mode.unwrap_or(default_mode) != Mode::Deny && pc.mac_only {
-            warnings.push(format!("{at}: 非 deny 模式下 mac_only 已关闭"));
+            warnings.push(format!("{at}: mac_only disabled for non-deny mode"));
             pc.mac_only = false;
         }
         ports.insert(port, pc);
@@ -221,7 +239,9 @@ pub fn parse(text: &str, now: chrono::DateTime<chrono::Utc>) -> Result<(Config, 
         default_mode,
         protected_ports,
         log_level,
-        socket: raw.socket.unwrap_or_else(|| "/run/portguard/portguard.sock".into()),
+        socket: raw
+            .socket
+            .unwrap_or_else(|| "/run/portguard/portguard.sock".into()),
         read_group: raw.read_group.unwrap_or_else(|| "portguard".into()),
         admin_group: raw.admin_group.unwrap_or_else(|| "portguard-admin".into()),
         gateway_macs,
@@ -238,7 +258,10 @@ impl Config {
         if self.protected_ports.contains(&port) {
             return Mode::Allow;
         }
-        self.ports.get(&port).and_then(|p| p.mode).unwrap_or(self.default_mode)
+        self.ports
+            .get(&port)
+            .and_then(|p| p.mode)
+            .unwrap_or(self.default_mode)
     }
 }
 
@@ -296,19 +319,25 @@ pub fn to_yaml(c: &Config) -> Result<String> {
 pub fn save(path: &Path, c: &Config, expected_sha256: Option<&str>) -> Result<String> {
     if let Some(expected) = expected_sha256 {
         if path.exists() && file_sha256(path)? != expected {
-            bail!("配置文件已被手工修改但未 reload，请先执行 pgctl reload");
+            bail!("config file was edited manually without reload, run pgctl reload first");
         }
     }
     let text = to_yaml(c)?;
-    let dir = path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
-    fs::create_dir_all(dir).with_context(|| format!("创建目录 {}", dir.display()))?;
-    let name = path.file_name().ok_or_else(|| anyhow!("无效配置路径"))?.to_string_lossy();
+    let dir = path
+        .parent()
+        .filter(|d| !d.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    fs::create_dir_all(dir).with_context(|| format!("create directory {}", dir.display()))?;
+    let name = path
+        .file_name()
+        .ok_or_else(|| anyhow!("invalid config path"))?
+        .to_string_lossy();
     let tmp = dir.join(format!(".{name}.tmp.{}", std::process::id()));
     let result = (|| -> Result<()> {
-        let mut f = fs::File::create(&tmp).with_context(|| format!("创建 {}", tmp.display()))?;
+        let mut f = fs::File::create(&tmp).with_context(|| format!("create {}", tmp.display()))?;
         f.write_all(text.as_bytes())?;
         f.sync_all()?;
-        fs::rename(&tmp, path).with_context(|| format!("重命名到 {}", path.display()))?;
+        fs::rename(&tmp, path).with_context(|| format!("rename to {}", path.display()))?;
         if let Ok(d) = fs::File::open(dir) {
             let _ = d.sync_all();
         }
@@ -389,7 +418,11 @@ ports:
 
     #[test]
     fn protected_port_forced_allow() {
-        let (c, w) = parse("ports: {22: {mode: deny, whitelist: [{ip: 1.2.3.4}]}}", now()).unwrap();
+        let (c, w) = parse(
+            "ports: {22: {mode: deny, whitelist: [{ip: 1.2.3.4}]}}",
+            now(),
+        )
+        .unwrap();
         assert_eq!(c.ports[&22].mode, Some(Mode::Allow));
         assert!(c.ports[&22].whitelist.is_empty());
         assert_eq!(w.len(), 2);
@@ -407,7 +440,10 @@ ports:
         assert_eq!(file_sha256(&path).unwrap(), h1);
         let loaded = load(&path).unwrap();
         assert_eq!(loaded.sha256, h1);
-        assert_eq!(loaded.config.ports[&3306].whitelist, c.ports[&3306].whitelist);
+        assert_eq!(
+            loaded.config.ports[&3306].whitelist,
+            c.ports[&3306].whitelist
+        );
         assert_eq!(loaded.config.sample.max_age.to_string(), "1h");
         // Same hash: write allowed.
         let h2 = save(&path, &c, Some(&h1)).unwrap();

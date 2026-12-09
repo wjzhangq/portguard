@@ -21,11 +21,21 @@ pub struct State<B: Backend> {
 
 impl<B: Backend> State<B> {
     /// Load the config and install it. Returns the state and load warnings.
-    pub fn start(path: PathBuf, mut backend: B, listening: Vec<u16>) -> Result<(Self, Vec<String>)> {
+    pub fn start(
+        path: PathBuf,
+        mut backend: B,
+        listening: Vec<u16>,
+    ) -> Result<(Self, Vec<String>)> {
         let loaded = config::load(&path)?;
         let plan = Plan::build(&loaded.config, &listening, Utc::now())?;
-        backend.apply(&plan, Utc::now()).context("下发初始规则")?;
-        let s = Self { path, config: loaded.config, sha256: loaded.sha256, backend, listening };
+        backend.apply(&plan, Utc::now()).context("apply initial rules")?;
+        let s = Self {
+            path,
+            config: loaded.config,
+            sha256: loaded.sha256,
+            backend,
+            listening,
+        };
         Ok((s, loaded.warnings))
     }
 
@@ -50,7 +60,7 @@ impl<B: Backend> State<B> {
             Err(e) => {
                 if let Some(old) = old {
                     if let Err(r) = self.backend.apply(&old, Utc::now()) {
-                        return Err(e.context(format!("回滚内核规则也失败: {r:#}")));
+                        return Err(e.context(format!("rolling back kernel rules also failed: {r:#}")));
                     }
                 }
                 Err(e)

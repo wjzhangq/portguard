@@ -102,6 +102,23 @@ rustup target add x86_64-unknown-linux-musl
 cargo build --release --target x86_64-unknown-linux-musl
 ```
 
+## 安装
+
+```bash
+sudo install -m 0755 target/release/portguard target/release/pgctl /usr/local/bin/
+sudo portguard init-config               # 生成 /etc/portguard/config.yaml（0600），已存在时需加 --force
+sudo portguard install-service --enable  # 安装 systemd 服务
+```
+
+`install-service` 依次执行：
+
+1. 配置文件不存在时生成默认配置；已存在时先校验，校验失败则中止。
+2. 创建配置中的 `read_group` / `admin_group`（系统组），已存在则跳过。
+3. 写入 `/etc/systemd/system/portguard.service`，已存在时需加 `--force`。
+4. 执行 `systemctl daemon-reload`；加 `--enable` 时再执行 `systemctl enable`，不会立即启动。
+
+可用 `--config`、`--bin`（默认为当前可执行文件）、`--unit-dir` 修改路径。服务的启动命令为 `portguard run --config <配置路径>`。`run` 目前只校验配置后退出，守护进程实现前不要启动该服务。
+
 ## 发布
 
 推送以 `v` 开头的 tag 后，GitHub Actions（`.github/workflows/release.yml`）会在 x86_64 和 aarch64 上运行测试，构建静态链接的 musl 版本，并创建 GitHub Release：

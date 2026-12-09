@@ -6,7 +6,8 @@ use portguard::types::{Mode, Rule};
 use std::fs;
 use std::path::PathBuf;
 
-const CFG: &str = "default_mode: monitor\nports:\n  3306:\n    mode: deny\n    whitelist: [{ ip: 10.0.0.1 }]\n";
+const CFG: &str =
+    "default_mode: monitor\nports:\n  3306:\n    mode: deny\n    whitelist: [{ ip: 10.0.0.1 }]\n";
 
 fn setup() -> (tempfile::TempDir, State<MemoryBackend>) {
     let dir = tempfile::tempdir().unwrap();
@@ -18,7 +19,12 @@ fn setup() -> (tempfile::TempDir, State<MemoryBackend>) {
 
 fn add_ip(ip: &str) -> impl FnOnce(&mut portguard::types::Config) -> anyhow::Result<()> + '_ {
     move |c| {
-        let r = Rule { ip: Some(ip.parse().map_err(anyhow::Error::msg)?), mac: None, comment: None, expires_at: None };
+        let r = Rule {
+            ip: Some(ip.parse().map_err(anyhow::Error::msg)?),
+            mac: None,
+            comment: None,
+            expires_at: None,
+        };
         c.ports.get_mut(&3306).unwrap().whitelist.push(r);
         Ok(())
     }
@@ -95,7 +101,10 @@ fn reload_failure_keeps_policy() {
 fn listening_ports_become_managed() {
     let (_d, mut s) = setup();
     s.set_listening(vec![8080, 8080]).unwrap();
-    assert_eq!(s.backend.current().unwrap().ports[&8080].mode, Mode::Monitor);
+    assert_eq!(
+        s.backend.current().unwrap().ports[&8080].mode,
+        Mode::Monitor
+    );
     s.backend.fail = true;
     assert!(s.set_listening(vec![9090]).is_err());
     assert_eq!(s.listening, vec![8080]);

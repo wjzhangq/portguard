@@ -16,12 +16,17 @@ const NFT_META_IIFTYPE: u32 = 8;
 const ARPHRD_ETHER: u16 = 1;
 
 fn set_names(port: u16, pp: &PortPlan) -> (String, String) {
-    let kind = if pp.mode == Mode::Deny { "allow" } else { "block" };
+    let kind = if pp.mode == Mode::Deny {
+        "allow"
+    } else {
+        "block"
+    };
     (format!("p{port}_{kind}_ip"), format!("p{port}_{kind}_mac"))
 }
 
 fn timeout_ms(e: &Entry, now: DateTime<Utc>) -> Option<u64> {
-    e.expires_at.map(|t| (t - now).num_milliseconds().max(1) as u64)
+    e.expires_at
+        .map(|t| (t - now).num_milliseconds().max(1) as u64)
 }
 
 /// Interval elements for one network: start (with optional timeout) and,
@@ -52,14 +57,20 @@ fn regular_chain(name: &str) -> Msg {
         ty: nl::NFT_MSG_NEWCHAIN,
         flags: nl::NLM_F_REQUEST | nl::NLM_F_ACK | nl::NLM_F_CREATE,
         family: nl::NFPROTO_IPV4,
-        attrs: Attrs::new().str(nl::NFTA_CHAIN_TABLE, TABLE).str(nl::NFTA_CHAIN_NAME, name),
+        attrs: Attrs::new()
+            .str(nl::NFTA_CHAIN_TABLE, TABLE)
+            .str(nl::NFTA_CHAIN_NAME, name),
         what: format!("chain {TABLE}/{name}"),
     }
 }
 
 fn lo_index() -> u32 {
     let i = unsafe { libc::if_nametoindex(b"lo\0".as_ptr() as *const libc::c_char) };
-    if i == 0 { 1 } else { i }
+    if i == 0 {
+        1
+    } else {
+        i
+    }
 }
 
 fn rule(chain: &str, exprs: Attrs, what: &str) -> Msg {
@@ -67,7 +78,12 @@ fn rule(chain: &str, exprs: Attrs, what: &str) -> Msg {
 }
 
 /// Rules of a per-port chain. Set ids refer to NEWSET messages in the same batch.
-fn port_rules(chain: &str, pp: &PortPlan, (ip, mac): &(String, String), ids: (u32, u32)) -> Vec<Msg> {
+fn port_rules(
+    chain: &str,
+    pp: &PortPlan,
+    (ip, mac): &(String, String),
+    ids: (u32, u32),
+) -> Vec<Msg> {
     let (hit, miss) = match pp.mode {
         Mode::Deny => (nl::NF_ACCEPT, nl::NF_DROP),
         _ => (nl::NF_DROP, nl::NF_ACCEPT),
@@ -88,15 +104,30 @@ fn port_rules(chain: &str, pp: &PortPlan, (ip, mac): &(String, String), ids: (u3
         .append(ex::counter())
         .append(ex::verdict(hit));
     v.push(rule(chain, e, "ether saddr"));
-    v.push(rule(chain, ex::counter().append(ex::verdict(miss)), "default"));
+    v.push(rule(
+        chain,
+        ex::counter().append(ex::verdict(miss)),
+        "default",
+    ));
     v
 }
 
 fn set_msgs(port: u16, pp: &PortPlan, ids: (u32, u32)) -> Vec<Msg> {
     let (ip, mac) = set_names(port, pp);
-    let extra = if pp.mode == Mode::Deny { 0 } else { nl::NFT_SET_TIMEOUT };
+    let extra = if pp.mode == Mode::Deny {
+        0
+    } else {
+        nl::NFT_SET_TIMEOUT
+    };
     vec![
-        nl::new_set_with_id(TABLE, &ip, nl::NFT_TYPE_IPV4_ADDR, 4, nl::NFT_SET_INTERVAL | extra, ids.0),
+        nl::new_set_with_id(
+            TABLE,
+            &ip,
+            nl::NFT_TYPE_IPV4_ADDR,
+            4,
+            nl::NFT_SET_INTERVAL | extra,
+            ids.0,
+        ),
         nl::new_set_with_id(TABLE, &mac, nl::NFT_TYPE_ETHER_ADDR, 6, extra, ids.1),
     ]
 }
@@ -115,7 +146,11 @@ fn elem_msgs<'a>(
     let t = |e: &Entry| if add { timeout_ms(e, now) } else { None };
     let ip_e: Vec<Attrs> = ips.flat_map(|(n, e)| ip_elems(n, t(e))).collect();
     let mac_e: Vec<Attrs> = macs.map(|(m, e)| mac_elem(m, t(e))).collect();
-    let mk = if add { nl::add_set_elems } else { nl::del_set_elems };
+    let mk = if add {
+        nl::add_set_elems
+    } else {
+        nl::del_set_elems
+    };
     let mut v = Vec::new();
     if !ip_e.is_empty() {
         v.push(mk(TABLE, &ip_set, ip_e));
@@ -131,12 +166,29 @@ fn elem_msgs<'a>(
 pub fn full_batch(plan: &Plan, now: DateTime<Utc>) -> Vec<Msg> {
     // NEWTABLE without EXCL succeeds whether or not the table exists, so the
     // DELTABLE that follows never fails with ENOENT.
-    let mut msgs = vec![Msg::new_table(TABLE), Msg::del_table(TABLE), Msg::new_table(TABLE)];
-    msgs.push(Msg::new_chain(TABLE, "input", nl::NF_INET_LOCAL_IN, 0, nl::NF_ACCEPT));
+    let mut msgs = vec![
+        Msg::new_table(TABLE),
+        Msg::del_table(TABLE),
+        Msg::new_table(TABLE),
+    ];
+    msgs.push(Msg::new_chain(
+        TABLE,
+        "input",
+        nl::NF_INET_LOCAL_IN,
+        0,
+        nl::NF_ACCEPT,
+    ));
     for (i, (&port, pp)) in plan.ports.iter().enumerate() {
         let id = (2 * i as u32 + 1, 2 * i as u32 + 2);
         msgs.extend(set_msgs(port, pp, id));
-        msgs.extend(elem_msgs(port, pp, pp.ips.iter(), pp.macs.iter(), now, true));
+        msgs.extend(elem_msgs(
+            port,
+            pp,
+            pp.ips.iter(),
+            pp.macs.iter(),
+            now,
+            true,
+        ));
         let chain = format!("p{port}");
         msgs.push(regular_chain(&chain));
         msgs.extend(port_rules(&chain, pp, &set_names(port, pp), id));
@@ -145,7 +197,8 @@ pub fn full_batch(plan: &Plan, now: DateTime<Utc>) -> Vec<Msg> {
         .append(ex::cmp(nl::NFT_CMP_EQ, &lo_index().to_ne_bytes()))
         .append(ex::verdict(nl::NF_ACCEPT));
     msgs.push(rule("input", lo, "iif lo"));
-    let est = ex::ct_state_any(nl::CT_STATE_ESTABLISHED | nl::CT_STATE_RELATED).append(ex::verdict(nl::NF_ACCEPT));
+    let est = ex::ct_state_any(nl::CT_STATE_ESTABLISHED | nl::CT_STATE_RELATED)
+        .append(ex::verdict(nl::NF_ACCEPT));
     msgs.push(rule("input", est, "ct state established,related"));
     for &port in plan.ports.keys() {
         for (proto, name) in [(6u8, "tcp"), (17u8, "udp")] {
@@ -168,7 +221,9 @@ pub fn diff_batch(old: &Plan, new: &Plan, now: DateTime<Utc>) -> Vec<Msg> {
     let mut dels = Vec::new();
     let mut adds = Vec::new();
     for (&port, np) in &new.ports {
-        let Some(op) = old.ports.get(&port) else { continue };
+        let Some(op) = old.ports.get(&port) else {
+            continue;
+        };
         let gone_ip = op.ips.iter().filter(|(k, v)| np.ips.get(k) != Some(v));
         let gone_mac = op.macs.iter().filter(|(k, v)| np.macs.get(k) != Some(v));
         dels.extend(elem_msgs(port, np, gone_ip, gone_mac, now, false));
@@ -187,13 +242,16 @@ pub struct NftBackend {
 
 impl NftBackend {
     pub fn new() -> Result<Self> {
-        Ok(Self { fd: nl::open()?, current: None })
+        Ok(Self {
+            fd: nl::open()?,
+            current: None,
+        })
     }
 
     fn send(&self, msgs: &[Msg]) -> Result<()> {
         match nl::send(&self.fd, msgs)? {
             (_, None) => Ok(()),
-            (_, Some(e)) => bail!("nftables 事务失败，内核保持原规则: {e}"),
+            (_, Some(e)) => bail!("nftables transaction failed, kernel kept previous rules: {e}"),
         }
     }
 }
@@ -205,12 +263,16 @@ impl Backend for NftBackend {
     fn apply(&mut self, plan: &Plan, now: DateTime<Utc>) -> Result<()> {
         if let Some(cur) = self.current.as_ref().filter(|c| c.same_shape(plan)) {
             let msgs = diff_batch(&cur.without_expired(now), plan, now);
-            match if msgs.is_empty() { Ok(()) } else { self.send(&msgs) } {
+            match if msgs.is_empty() {
+                Ok(())
+            } else {
+                self.send(&msgs)
+            } {
                 Ok(()) => {
                     self.current = Some(plan.clone());
                     return Ok(());
                 }
-                Err(e) => tracing::warn!("增量更新失败，改为整表替换: {e:#}"),
+                Err(e) => tracing::warn!("incremental update failed, replacing whole table: {e:#}"),
             }
         }
         self.send(&full_batch(plan, now))?;
@@ -249,9 +311,19 @@ mod tests {
 
     #[test]
     fn full_batch_replaces_table_atomically() {
-        let m = full_batch(&plan("ports: {3306: {mode: deny, whitelist: [{ip: 10.0.0.0/24}]}}"), now());
+        let m = full_batch(
+            &plan("ports: {3306: {mode: deny, whitelist: [{ip: 10.0.0.0/24}]}}"),
+            now(),
+        );
         let ty: Vec<u16> = m.iter().take(3).map(|m| m.ty).collect();
-        assert_eq!(ty, [nl::NFT_MSG_NEWTABLE, nl::NFT_MSG_DELTABLE, nl::NFT_MSG_NEWTABLE]);
+        assert_eq!(
+            ty,
+            [
+                nl::NFT_MSG_NEWTABLE,
+                nl::NFT_MSG_DELTABLE,
+                nl::NFT_MSG_NEWTABLE
+            ]
+        );
         let w = whats(&m);
         assert!(w.contains(&"set portguard/p3306_allow_ip"));
         assert!(w.contains(&"set portguard/p22_block_ip"));
@@ -271,11 +343,19 @@ mod tests {
     #[test]
     fn diff_has_only_element_messages() {
         let a = plan("ports: {80: {mode: deny, whitelist: [{ip: 10.0.0.0/24}, {ip: 10.0.1.1}]}}");
-        let b = plan("ports: {80: {mode: deny, whitelist: [{ip: 10.0.1.1}, {mac: aa:bb:cc:dd:ee:ff}]}}");
+        let b = plan(
+            "ports: {80: {mode: deny, whitelist: [{ip: 10.0.1.1}, {mac: aa:bb:cc:dd:ee:ff}]}}",
+        );
         let m = diff_batch(&a, &b, now());
         let ty: Vec<u16> = m.iter().map(|m| m.ty).collect();
         assert_eq!(ty, [nl::NFT_MSG_DELSETELEM, nl::NFT_MSG_NEWSETELEM]);
-        assert_eq!(whats(&m), ["set portguard/p80_allow_ip del", "set portguard/p80_allow_mac add"]);
+        assert_eq!(
+            whats(&m),
+            [
+                "set portguard/p80_allow_ip del",
+                "set portguard/p80_allow_mac add"
+            ]
+        );
         assert!(diff_batch(&a, &a, now()).is_empty());
     }
 }

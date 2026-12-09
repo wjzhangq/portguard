@@ -83,15 +83,20 @@ pub fn attr<'a>(attrs: &[(u16, &'a [u8])], ty: u16) -> Option<&'a [u8]> {
 }
 
 pub fn attr_str(attrs: &[(u16, &[u8])], ty: u16) -> Option<String> {
-    attr(attrs, ty).map(|d| String::from_utf8_lossy(d.split(|b| *b == 0).next().unwrap_or(d)).into_owned())
+    attr(attrs, ty)
+        .map(|d| String::from_utf8_lossy(d.split(|b| *b == 0).next().unwrap_or(d)).into_owned())
 }
 
 pub fn attr_be64(attrs: &[(u16, &[u8])], ty: u16) -> Option<u64> {
-    attr(attrs, ty).and_then(|d| d.try_into().ok()).map(u64::from_be_bytes)
+    attr(attrs, ty)
+        .and_then(|d| d.try_into().ok())
+        .map(u64::from_be_bytes)
 }
 
 pub fn attr_be32(attrs: &[(u16, &[u8])], ty: u16) -> Option<u32> {
-    attr(attrs, ty).and_then(|d| d.try_into().ok()).map(u32::from_be_bytes)
+    attr(attrs, ty)
+        .and_then(|d| d.try_into().ok())
+        .map(u32::from_be_bytes)
 }
 
 /// One message inside a batch: type, extra flags, family, attributes, label for errors.
@@ -252,7 +257,9 @@ impl Msg {
             ty: NFT_MSG_DELCHAIN,
             flags: NLM_F_REQUEST | NLM_F_ACK,
             family: NFPROTO_IPV4,
-            attrs: Attrs::new().str(NFTA_CHAIN_TABLE, table).str(NFTA_CHAIN_NAME, chain),
+            attrs: Attrs::new()
+                .str(NFTA_CHAIN_TABLE, table)
+                .str(NFTA_CHAIN_NAME, chain),
             what: format!("del chain {}/{}", table, chain),
         }
     }
@@ -274,7 +281,14 @@ pub fn new_set(table: &str, name: &str, key_type: u32, key_len: u32, flags: u32)
 
 /// Like `new_set`, with a caller-chosen batch id so `ex::lookup` in the
 /// same batch can reference the set.
-pub fn new_set_with_id(table: &str, name: &str, key_type: u32, key_len: u32, flags: u32, id: u32) -> Msg {
+pub fn new_set_with_id(
+    table: &str,
+    name: &str,
+    key_type: u32,
+    key_len: u32,
+    flags: u32,
+    id: u32,
+) -> Msg {
     let attrs = Attrs::new()
         .str(NFTA_SET_TABLE, table)
         .str(NFTA_SET_NAME, name)
@@ -291,31 +305,67 @@ pub fn new_set_with_id(table: &str, name: &str, key_type: u32, key_len: u32, fla
     }
 }
 
-fn set_elems_msg(ty: u16, flags: u16, table: &str, set: &str, elements: Vec<Attrs>, what: String) -> Msg {
-    let list = elements.into_iter().fold(Attrs::new(), |a, e| a.nest(NFTA_LIST_ELEM, e));
+fn set_elems_msg(
+    ty: u16,
+    flags: u16,
+    table: &str,
+    set: &str,
+    elements: Vec<Attrs>,
+    what: String,
+) -> Msg {
+    let list = elements
+        .into_iter()
+        .fold(Attrs::new(), |a, e| a.nest(NFTA_LIST_ELEM, e));
     let attrs = Attrs::new()
         .str(NFTA_SET_ELEM_LIST_TABLE, table)
         .str(NFTA_SET_ELEM_LIST_SET, set)
         .nest(NFTA_SET_ELEM_LIST_ELEMENTS, list);
-    Msg { ty, flags, family: NFPROTO_IPV4, attrs, what }
+    Msg {
+        ty,
+        flags,
+        family: NFPROTO_IPV4,
+        attrs,
+        what,
+    }
 }
 
 /// Add elements to a set. Each element is built from the `elem_*` helpers.
 pub fn add_set_elems(table: &str, set: &str, elements: Vec<Attrs>) -> Msg {
     let flags = NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE;
-    set_elems_msg(NFT_MSG_NEWSETELEM, flags, table, set, elements, format!("set {}/{} add", table, set))
+    set_elems_msg(
+        NFT_MSG_NEWSETELEM,
+        flags,
+        table,
+        set,
+        elements,
+        format!("set {}/{} add", table, set),
+    )
 }
 
 /// Delete elements from a set.
 pub fn del_set_elems(table: &str, set: &str, elements: Vec<Attrs>) -> Msg {
     let flags = NLM_F_REQUEST | NLM_F_ACK;
-    set_elems_msg(NFT_MSG_DELSETELEM, flags, table, set, elements, format!("set {}/{} del", table, set))
+    set_elems_msg(
+        NFT_MSG_DELSETELEM,
+        flags,
+        table,
+        set,
+        elements,
+        format!("set {}/{} del", table, set),
+    )
 }
 
 /// Dump request for all elements of a set. Send it with `dump`, not `send`:
 /// the kernel rejects GET messages inside a batch.
 pub fn get_set_elems(table: &str, set: &str) -> Msg {
-    set_elems_msg(NFT_MSG_GETSETELEM, NLM_F_REQUEST | NLM_F_DUMP, table, set, Vec::new(), format!("get set {}/{}", table, set))
+    set_elems_msg(
+        NFT_MSG_GETSETELEM,
+        NLM_F_REQUEST | NLM_F_DUMP,
+        table,
+        set,
+        Vec::new(),
+        format!("get set {}/{}", table, set),
+    )
 }
 
 /// One expression wrapped as a list element of NFTA_RULE_EXPRESSIONS.
@@ -343,10 +393,15 @@ fn expr_verdict(verdict: u32) -> Attrs {
     expr(
         "immediate",
         Some(
-            Attrs::new().be32(NFTA_IMMEDIATE_DREG, NFT_REG_VERDICT).nest(
-                NFTA_IMMEDIATE_DATA,
-                Attrs::new().nest(NFTA_DATA_VERDICT, Attrs::new().be32(NFTA_VERDICT_CODE, verdict)),
-            ),
+            Attrs::new()
+                .be32(NFTA_IMMEDIATE_DREG, NFT_REG_VERDICT)
+                .nest(
+                    NFTA_IMMEDIATE_DATA,
+                    Attrs::new().nest(
+                        NFTA_DATA_VERDICT,
+                        Attrs::new().be32(NFTA_VERDICT_CODE, verdict),
+                    ),
+                ),
         ),
     )
 }
@@ -379,7 +434,11 @@ pub fn new_rule_port_accept(table: &str, chain: &str, proto: &str, port: u16) ->
     let exprs = Attrs::new()
         .append(expr(
             "meta",
-            Some(Attrs::new().be32(NFTA_META_KEY, NFT_META_L4PROTO).be32(NFTA_META_DREG, NFT_REG_1)),
+            Some(
+                Attrs::new()
+                    .be32(NFTA_META_KEY, NFT_META_L4PROTO)
+                    .be32(NFTA_META_DREG, NFT_REG_1),
+            ),
         ))
         .append(expr_cmp_eq(&[proto_num]))
         .append(expr(
@@ -400,7 +459,12 @@ pub fn new_rule_port_accept(table: &str, chain: &str, proto: &str, port: u16) ->
 
 /// A rule with only a counter.
 pub fn new_rule_counter(table: &str, chain: &str) -> Msg {
-    rule_msg(table, chain, expr_counter(), format!("rule {}/{} counter", table, chain))
+    rule_msg(
+        table,
+        chain,
+        expr_counter(),
+        format!("rule {}/{} counter", table, chain),
+    )
 }
 
 /// `counter drop`.
@@ -415,7 +479,12 @@ pub fn new_rule_accept(table: &str, chain: &str) -> Msg {
 
 fn new_rule_verdict(table: &str, chain: &str, verdict: u32) -> Msg {
     let exprs = expr_counter().append(expr_verdict(verdict));
-    rule_msg(table, chain, exprs, format!("rule {}/{} verdict {}", table, chain, verdict))
+    rule_msg(
+        table,
+        chain,
+        exprs,
+        format!("rule {}/{} verdict {}", table, chain, verdict),
+    )
 }
 
 // Constants for the generic expression builders below.
@@ -447,7 +516,14 @@ pub mod ex {
     use super::*;
 
     pub fn meta(key: u32) -> Attrs {
-        expr("meta", Some(Attrs::new().be32(NFTA_META_KEY, key).be32(NFTA_META_DREG, NFT_REG_1)))
+        expr(
+            "meta",
+            Some(
+                Attrs::new()
+                    .be32(NFTA_META_KEY, key)
+                    .be32(NFTA_META_DREG, NFT_REG_1),
+            ),
+        )
     }
     pub fn payload(base: u32, offset: u32, len: u32) -> Attrs {
         let d = Attrs::new()
@@ -465,7 +541,14 @@ pub mod ex {
         expr("cmp", Some(d))
     }
     pub fn ct_state() -> Attrs {
-        expr("ct", Some(Attrs::new().be32(NFTA_CT_KEY, NFT_CT_STATE).be32(NFTA_CT_DREG, NFT_REG_1)))
+        expr(
+            "ct",
+            Some(
+                Attrs::new()
+                    .be32(NFTA_CT_KEY, NFT_CT_STATE)
+                    .be32(NFTA_CT_DREG, NFT_REG_1),
+            ),
+        )
     }
     /// reg1 = (reg1 & mask) ^ 0 on a 4-byte value (`ct state` bit tests).
     pub fn bitwise_mask32(mask: u32) -> Attrs {
@@ -473,13 +556,21 @@ pub mod ex {
             .be32(NFTA_BITWISE_SREG, NFT_REG_1)
             .be32(NFTA_BITWISE_DREG, NFT_REG_1)
             .be32(NFTA_BITWISE_LEN, 4)
-            .nest(NFTA_BITWISE_MASK, Attrs::new().bytes(NFTA_DATA_VALUE, &mask.to_ne_bytes()))
-            .nest(NFTA_BITWISE_XOR, Attrs::new().bytes(NFTA_DATA_VALUE, &0u32.to_ne_bytes()));
+            .nest(
+                NFTA_BITWISE_MASK,
+                Attrs::new().bytes(NFTA_DATA_VALUE, &mask.to_ne_bytes()),
+            )
+            .nest(
+                NFTA_BITWISE_XOR,
+                Attrs::new().bytes(NFTA_DATA_VALUE, &0u32.to_ne_bytes()),
+            );
         expr("bitwise", Some(d))
     }
     /// `ct state & bits != 0`.
     pub fn ct_state_any(bits: u32) -> Attrs {
-        ct_state().append(bitwise_mask32(bits)).append(cmp(NFT_CMP_NEQ, &0u32.to_ne_bytes()))
+        ct_state()
+            .append(bitwise_mask32(bits))
+            .append(cmp(NFT_CMP_NEQ, &0u32.to_ne_bytes()))
     }
     /// Match reg1 against a set created in the same batch (name + batch id).
     pub fn lookup(set: &str, set_id: u32) -> Attrs {
@@ -496,7 +587,9 @@ pub mod ex {
         expr_verdict(code)
     }
     pub fn jump(chain: &str) -> Attrs {
-        let v = Attrs::new().be32(NFTA_VERDICT_CODE, NFT_JUMP).str(NFTA_VERDICT_CHAIN, chain);
+        let v = Attrs::new()
+            .be32(NFTA_VERDICT_CODE, NFT_JUMP)
+            .str(NFTA_VERDICT_CHAIN, chain);
         let d = Attrs::new()
             .be32(NFTA_IMMEDIATE_DREG, NFT_REG_VERDICT)
             .nest(NFTA_IMMEDIATE_DATA, Attrs::new().nest(NFTA_DATA_VERDICT, v));
@@ -539,10 +632,14 @@ pub fn elem_timeout_ms(ms: u64) -> Attrs {
 pub fn open() -> Result<OwnedFd> {
     use std::os::fd::FromRawFd;
     let fd = unsafe {
-        libc::socket(libc::AF_NETLINK, libc::SOCK_RAW | libc::SOCK_CLOEXEC, libc::NETLINK_NETFILTER)
+        libc::socket(
+            libc::AF_NETLINK,
+            libc::SOCK_RAW | libc::SOCK_CLOEXEC,
+            libc::NETLINK_NETFILTER,
+        )
     };
     if fd < 0 {
-        return Err(anyhow::Error::from(io::Error::last_os_error()).context("打开 netlink socket"));
+        return Err(anyhow::Error::from(io::Error::last_os_error()).context("open netlink socket"));
     }
     Ok(unsafe { OwnedFd::from_raw_fd(fd) })
 }
@@ -562,13 +659,17 @@ pub fn elem_userdata(comment: &str) -> Attrs {
 /// Parse IP from element key.
 pub fn parse_elem_ip(data: &[u8]) -> Option<u32> {
     let attrs = parse_attrs(data);
-    attr(&attrs, NFTA_DATA_VALUE).and_then(|d| d.try_into().ok()).map(u32::from_be_bytes)
+    attr(&attrs, NFTA_DATA_VALUE)
+        .and_then(|d| d.try_into().ok())
+        .map(u32::from_be_bytes)
 }
 
 /// Parse MAC from element key.
 pub fn parse_elem_mac(data: &[u8]) -> Option<[u8; 6]> {
     let attrs = parse_attrs(data);
-    attr(&attrs, NFTA_DATA_VALUE).and_then(|d| d.try_into().ok()).map(|arr: [u8; 6]| arr)
+    attr(&attrs, NFTA_DATA_VALUE)
+        .and_then(|d| d.try_into().ok())
+        .map(|arr: [u8; 6]| arr)
 }
 
 /// Parse comment from element userdata.
@@ -612,7 +713,15 @@ const NLMSG_HDRLEN: usize = 16;
 const NFGENMSG_LEN: usize = 4;
 
 /// Append nlmsghdr + nfgenmsg + attributes (20-byte header).
-fn push_msg(buf: &mut Vec<u8>, ty: u16, flags: u16, seq: u32, family: u8, res_id: u16, attrs: &[u8]) {
+fn push_msg(
+    buf: &mut Vec<u8>,
+    ty: u16,
+    flags: u16,
+    seq: u32,
+    family: u8,
+    res_id: u16,
+    attrs: &[u8],
+) {
     let len = NLMSG_HDRLEN + NFGENMSG_LEN + attrs.len();
     buf.extend_from_slice(&(len as u32).to_ne_bytes());
     buf.extend_from_slice(&ty.to_ne_bytes());
@@ -630,13 +739,37 @@ fn push_msg(buf: &mut Vec<u8>, ty: u16, flags: u16, seq: u32, family: u8, res_id
 pub fn encode_batch(msgs: &[Msg]) -> Vec<u8> {
     let mut batch = Vec::with_capacity(4096);
     let subsys = NFNL_SUBSYS_NFTABLES as u16;
-    push_msg(&mut batch, NFNL_MSG_BATCH_BEGIN, NLM_F_REQUEST, 0, 0, subsys, &[]);
+    push_msg(
+        &mut batch,
+        NFNL_MSG_BATCH_BEGIN,
+        NLM_F_REQUEST,
+        0,
+        0,
+        subsys,
+        &[],
+    );
     for (i, m) in msgs.iter().enumerate() {
         let ty = (subsys << 8) | m.ty;
-        push_msg(&mut batch, ty, m.flags, i as u32 + 1, m.family, 0, &m.attrs.0);
+        push_msg(
+            &mut batch,
+            ty,
+            m.flags,
+            i as u32 + 1,
+            m.family,
+            0,
+            &m.attrs.0,
+        );
     }
     let end_seq = msgs.len() as u32 + 1;
-    push_msg(&mut batch, NFNL_MSG_BATCH_END, NLM_F_REQUEST, end_seq, 0, subsys, &[]);
+    push_msg(
+        &mut batch,
+        NFNL_MSG_BATCH_END,
+        NLM_F_REQUEST,
+        end_seq,
+        0,
+        subsys,
+        &[],
+    );
     batch
 }
 
@@ -653,9 +786,18 @@ pub fn decode_msgs(buf: &[u8]) -> Vec<Resp> {
         let ty = u16::from_ne_bytes([h[4], h[5]]);
         let flags = u16::from_ne_bytes([h[6], h[7]]);
         let seq = u32::from_ne_bytes([h[8], h[9], h[10], h[11]]);
-        let skip = if ty == NLMSG_ERROR || ty == NLMSG_DONE { NLMSG_HDRLEN } else { NLMSG_HDRLEN + NFGENMSG_LEN };
+        let skip = if ty == NLMSG_ERROR || ty == NLMSG_DONE {
+            NLMSG_HDRLEN
+        } else {
+            NLMSG_HDRLEN + NFGENMSG_LEN
+        };
         let data = h[skip.min(len)..len].to_vec();
-        out.push(Resp { ty, flags, seq, data });
+        out.push(Resp {
+            ty,
+            flags,
+            seq,
+            data,
+        });
         off += align4(len);
     }
     out
@@ -667,7 +809,14 @@ pub fn decode_msgs(buf: &[u8]) -> Vec<Resp> {
 /// Returns (non-ACK replies, first error labeled with the failing message).
 pub fn send(fd: &OwnedFd, msgs: &[Msg]) -> Result<(Vec<Resp>, Option<String>)> {
     let batch = encode_batch(msgs);
-    let n = unsafe { libc::send(fd.as_raw_fd(), batch.as_ptr() as *const _, batch.len(), libc::MSG_NOSIGNAL) };
+    let n = unsafe {
+        libc::send(
+            fd.as_raw_fd(),
+            batch.as_ptr() as *const _,
+            batch.len(),
+            libc::MSG_NOSIGNAL,
+        )
+    };
     if n < 0 {
         return Err(anyhow::Error::from(io::Error::last_os_error()).context("send netlink"));
     }
@@ -675,7 +824,14 @@ pub fn send(fd: &OwnedFd, msgs: &[Msg]) -> Result<(Vec<Resp>, Option<String>)> {
     let mut error_msg: Option<String> = None;
     let mut buf = vec![0u8; 1 << 16];
     loop {
-        let n = unsafe { libc::recv(fd.as_raw_fd(), buf.as_mut_ptr() as *mut _, buf.len(), libc::MSG_DONTWAIT) };
+        let n = unsafe {
+            libc::recv(
+                fd.as_raw_fd(),
+                buf.as_mut_ptr() as *mut _,
+                buf.len(),
+                libc::MSG_DONTWAIT,
+            )
+        };
         if n < 0 {
             let e = io::Error::last_os_error();
             if e.kind() == io::ErrorKind::WouldBlock {
@@ -691,8 +847,12 @@ pub fn send(fd: &OwnedFd, msgs: &[Msg]) -> Result<(Vec<Resp>, Option<String>)> {
                 NLMSG_ERROR if r.data.len() >= 4 => {
                     let err = i32::from_ne_bytes([r.data[0], r.data[1], r.data[2], r.data[3]]);
                     if err < 0 && error_msg.is_none() {
-                        let what = (r.seq as usize).checked_sub(1).and_then(|i| msgs.get(i)).map_or("batch", |m| m.what.as_str());
-                        error_msg = Some(format!("{}: {}", what, io::Error::from_raw_os_error(-err)));
+                        let what = (r.seq as usize)
+                            .checked_sub(1)
+                            .and_then(|i| msgs.get(i))
+                            .map_or("batch", |m| m.what.as_str());
+                        error_msg =
+                            Some(format!("{}: {}", what, io::Error::from_raw_os_error(-err)));
                     }
                 }
                 NLMSG_ERROR | NLMSG_DONE => {}
@@ -775,13 +935,26 @@ mod tests {
         let list = parse_attrs(attr(&parsed, NFTA_RULE_EXPRESSIONS).unwrap());
         assert!(list.iter().all(|(t, _)| *t == NFTA_LIST_ELEM));
         let exprs: Vec<_> = list.iter().map(|(_, d)| parse_attrs(d)).collect();
-        let names: Vec<_> = exprs.iter().map(|e| attr_str(e, NFTA_EXPR_NAME).unwrap()).collect();
+        let names: Vec<_> = exprs
+            .iter()
+            .map(|e| attr_str(e, NFTA_EXPR_NAME).unwrap())
+            .collect();
         assert_eq!(names, ["meta", "cmp", "payload", "cmp", "immediate"]);
         let data = |i: usize| parse_attrs(attr(&exprs[i], NFTA_EXPR_DATA).unwrap());
         assert_eq!(attr_be32(&data(0), NFTA_META_KEY), Some(NFT_META_L4PROTO));
-        let cmp_val = |i: usize| attr(&parse_attrs(attr(&data(i), NFTA_CMP_DATA).unwrap()), NFTA_DATA_VALUE).unwrap().to_vec();
+        let cmp_val = |i: usize| {
+            attr(
+                &parse_attrs(attr(&data(i), NFTA_CMP_DATA).unwrap()),
+                NFTA_DATA_VALUE,
+            )
+            .unwrap()
+            .to_vec()
+        };
         assert_eq!(cmp_val(1), vec![6u8]);
-        assert_eq!(attr_be32(&data(2), NFTA_PAYLOAD_BASE), Some(NFT_PAYLOAD_TRANSPORT_HEADER));
+        assert_eq!(
+            attr_be32(&data(2), NFTA_PAYLOAD_BASE),
+            Some(NFT_PAYLOAD_TRANSPORT_HEADER)
+        );
         assert_eq!(attr_be32(&data(2), NFTA_PAYLOAD_OFFSET), Some(2));
         assert_eq!(cmp_val(3), 80u16.to_be_bytes().to_vec());
         let imm = parse_attrs(attr(&data(4), NFTA_IMMEDIATE_DATA).unwrap());
@@ -822,6 +995,9 @@ mod tests {
     fn elem_userdata_comment() {
         let ud = elem_userdata("test comment");
         let parsed = parse_attrs(&ud.0);
-        assert_eq!(attr_str(&parsed, NFTA_SET_ELEM_USERDATA), Some("test comment".into()));
+        assert_eq!(
+            attr_str(&parsed, NFTA_SET_ELEM_USERDATA),
+            Some("test comment".into())
+        );
     }
 }
