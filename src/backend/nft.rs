@@ -6,7 +6,7 @@ use anyhow::{bail, Result};
 use chrono::{DateTime, Utc};
 use std::os::fd::OwnedFd;
 
-use super::Backend;
+use super::{ApplyOutcome, Backend};
 use crate::netlink::{self as nl, ex, Attrs, Msg};
 use crate::plan::{Entry, Plan, PortPlan};
 use crate::types::Mode;
@@ -288,8 +288,9 @@ impl NftBackend {
 impl Backend for NftBackend {
     /// Same shape as the live plan: send only the element diff. Otherwise,
     /// or if the diff fails (e.g. an element expired in between), replace
-    /// the whole table atomically.
-    fn apply(&mut self, plan: &Plan, now: DateTime<Utc>) -> Result<()> {
+    /// the whole table atomically. A full replace zeroes counters; that is
+    /// reported via [`ApplyOutcome::counters_cleared`].
+    fn apply(&mut self, plan: &Plan, now: DateTime<Utc>) -> Result<ApplyOutcome> {
         if let Some(cur) = self.current.as_ref().filter(|c| c.same_shape(plan)) {
             let msgs = diff_batch(&cur.without_expired(now), plan, now);
             match if msgs.is_empty() {
@@ -299,14 +300,18 @@ impl Backend for NftBackend {
             } {
                 Ok(()) => {
                     self.current = Some(plan.clone());
-                    return Ok(());
+                    return Ok(ApplyOutcome {
+                        counters_cleared: false,
+                    });
                 }
                 Err(e) => tracing::warn!("incremental update failed, replacing whole table: {e:#}"),
             }
         }
         self.send(&full_batch(plan, now))?;
         self.current = Some(plan.clone());
-        Ok(())
+        Ok(ApplyOutcome {
+            counters_cleared: true,
+        })
     }
 
     fn destroy(&mut self) -> Result<()> {

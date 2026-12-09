@@ -197,7 +197,8 @@ pub fn lock_pid_file(path: &Path) -> Result<std::fs::File> {
     Ok(f)
 }
 
-/// Run blocking work (netlink, NSS, file I/O) on the core off the async workers.
+/// Run blocking work (netlink, file I/O) that needs the Core lock off the
+/// async workers. NSS auth runs outside this helper so it does not hold the lock.
 async fn with_core<T: Send + 'static>(
     core: &Shared,
     f: impl FnOnce(&mut Core<NftBackend, RealSys>) -> T + Send + 'static,
@@ -308,11 +309,23 @@ async fn client(
         Ok(r) => r,
         Err(e) => return reply(&mut stream, &Response::err(format!("invalid request: {e}"))).await,
     };
-    let resp = with_core(&core, move |c| {
+    // NSS (getpwuid_r / getgrouplist) can block on remote directories; do it
+    // outside the Core lock so ticks and other clients stay responsive.
+    let resp = tokio::task::spawn_blocking(move || {
+        let (rg, ag) = {
+            let c = core.lock().unwrap();
+            (
+                c.state.config.read_group.clone(),
+                c.state.config.admin_group.clone(),
+            )
+        };
         // Groups are resolved per request, so membership changes apply at once.
-        let (rg, ag) = (c.state.config.read_group.clone(), c.state.config.admin_group.clone());
         let (user, level) = auth::level(uid, &rg, &ag);
-        let need = if req.is_admin() { Level::Admin } else { Level::Read };
+        let need = if req.is_admin() {
+            Level::Admin
+        } else {
+            Level::Read
+        };
         if level < need {
             let groups = match (need, rg.is_empty(), ag.is_empty()) {
                 (Level::Admin, _, true) | (_, true, true) => "only root is allowed".to_string(),
@@ -324,9 +337,11 @@ async fn client(
             tracing::warn!(target: "audit", uid, user = %user, "{req:?} -> refused: permission denied");
             return Response::err(format!("permission denied, {groups}"));
         }
+        let mut c = core.lock().unwrap();
         c.handle(&Caller { uid, user, level }, req)
     })
-    .await;
+    .await
+    .expect("auth/handle task panicked");
     reply(&mut stream, &resp).await
 }
 
