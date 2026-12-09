@@ -262,6 +262,7 @@ pgctl sample rate PORT RATE     # 0 表示不限速
 - **采样**：启动时从 NFLOG group 100 开始依次尝试到 199，使用第一个未被占用的 group，日志和 `pgctl config get PORT` 会显示实际使用的号码。其他程序的 log 规则如果也发到这个 group，报文前缀不是 `pg:`，会被忽略。全部被占用或 nfnetlink_log 不可用时，守护进程照常运行，不下发采样规则，`config get` 显示 unavailable 及原因，`pgctl sample` 命令返回错误。`pgctl sample enable/disable/rate` 的设置只在内存中，reload 后保留，守护进程重启后恢复为配置文件中的 `sample.rate`。
 - **权限**：每次请求按调用方 uid 重新查询用户组。单个请求不超过 16 KiB、5 秒内必须发送完毕；每个 uid 最多 4 个并发连接，总计 64 个。
 - **审计**：修改类命令和被拒绝的请求以 `audit` target 写入日志，包含 uid、用户名、命令以及端口修改前后的规则。
+- **单实例**：启动时对 `/run/portguard/portguard.pid` 加排他 `flock` 并写入 PID，已有守护进程在运行时第二个直接报错退出，不会改动内核规则。锁随进程退出（包括崩溃）自动释放，残留的 PID 文件不影响重启。
 - **信号**：SIGHUP 重新加载配置；SIGTERM/SIGINT 删除 `ip portguard` 表后退出。守护进程崩溃（包括 SIGKILL）时规则保留，下次启动时整表替换。
 - **日志级别**：取配置中的 `log_level`，可用环境变量 `RUST_LOG` 覆盖。修改 `log_level` 或 `socket` 需要重启守护进程。
 

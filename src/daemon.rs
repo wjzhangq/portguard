@@ -52,6 +52,8 @@ pub fn run(path: &Path) -> Result<()> {
     // Validate before touching the kernel; startup refuses an invalid config.
     let loaded = config::load(path)?;
     init_logging(&loaded.config.log_level);
+    // Held until exit; a second daemon fails here before touching the kernel.
+    let _pid = lock_pid_file(Path::new(PID_FILE))?;
     tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -97,7 +99,6 @@ async fn serve(path: PathBuf) -> Result<()> {
 
     let result = async {
         let listener = bind_socket(&socket)?;
-        write_pid();
         tracing::info!(
             "portguard {} started, managing {} port(s), socket {}",
             env!("CARGO_PKG_VERSION"),
@@ -114,7 +115,6 @@ async fn serve(path: PathBuf) -> Result<()> {
     .await;
 
     let _ = std::fs::remove_file(&socket);
-    let _ = std::fs::remove_file(PID_FILE);
     // Normal exit removes the table (PRD 7.1). After a crash it stays in place.
     let mut c = core.lock().unwrap();
     match c.state.backend.destroy() {
@@ -163,10 +163,38 @@ fn bind_socket(path: &Path) -> Result<UnixListener> {
     Ok(l)
 }
 
-fn write_pid() {
-    if let Err(e) = std::fs::write(PID_FILE, format!("{}\n", std::process::id())) {
-        tracing::warn!("write {PID_FILE}: {e}");
+/// Open `path`, take an exclusive `flock` and write our PID into it. The
+/// lock is released when the returned file is dropped or the process dies,
+/// so a stale file left by a crash never blocks a restart. The file is not
+/// removed on exit: unlinking a lock file races with a starting daemon.
+pub fn lock_pid_file(path: &Path) -> Result<std::fs::File> {
+    use std::io::{Read, Seek, Write};
+    use std::os::fd::AsRawFd;
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
     }
+    let mut f = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)
+        .with_context(|| format!("open {}", path.display()))?;
+    // SAFETY: f is an open file descriptor for the duration of the call.
+    if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        let e = std::io::Error::last_os_error();
+        if e.raw_os_error() == Some(libc::EWOULDBLOCK) {
+            let mut pid = String::new();
+            let _ = f.read_to_string(&mut pid);
+            bail!("another portguard daemon is running (pid {}, lock {})", pid.trim(), path.display());
+        }
+        return Err(anyhow::Error::from(e).context(format!("lock {}", path.display())));
+    }
+    f.set_len(0)?;
+    f.rewind()?;
+    writeln!(f, "{}", std::process::id())?;
+    f.sync_all()?;
+    Ok(f)
 }
 
 /// Run blocking work (netlink, NSS, file I/O) on the core off the async workers.
@@ -300,4 +328,21 @@ async fn client(
     })
     .await;
     reply(&mut stream, &resp).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pid_lock_is_exclusive() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("run/portguard.pid");
+        let held = lock_pid_file(&path).unwrap();
+        let e = lock_pid_file(&path).unwrap_err().to_string();
+        assert!(e.contains("another portguard daemon is running"), "{e}");
+        assert!(e.contains(&std::process::id().to_string()), "{e}");
+        drop(held);
+        lock_pid_file(&path).unwrap();
+    }
 }
