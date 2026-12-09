@@ -2,3 +2,6 @@
 //!
 //! The daemon (`portguard`) owns the `ip portguard` nftables table and
 //! serves the CLI (`pgctl`) over a Unix socket. See `prd.md` for the spec.
+
+pub mod config;
+pub mod types;
