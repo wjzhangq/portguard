@@ -102,6 +102,17 @@ rustup target add x86_64-unknown-linux-musl
 cargo build --release --target x86_64-unknown-linux-musl
 ```
 
+## 发布
+
+推送以 `v` 开头的 tag 后，GitHub Actions（`.github/workflows/release.yml`）会在 x86_64 和 aarch64 上运行测试，构建静态链接的 musl 版本，并创建 GitHub Release：
+
+```bash
+git tag v0.1.0
+git push origin v0.1.0
+```
+
+Release 附件为 `portguard-<tag>-<target>.tar.gz`（包含 `portguard`、`pgctl` 和 README）及对应的 `.sha256` 文件，target 为 `x86_64-unknown-linux-musl` 或 `aarch64-unknown-linux-musl`。
+
 ## 测试
 
 ```bash
