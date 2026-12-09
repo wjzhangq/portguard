@@ -139,7 +139,7 @@ git tag v0.1.0
 git push origin v0.1.0
 ```
 
-Release 附件为 `portguard-<tag>-<target>.tar.gz`（包含 `portguard`、`pgctl` 和 README）及对应的 `.sha256` 文件，target 为 `x86_64-unknown-linux-musl` 或 `aarch64-unknown-linux-musl`。
+Release 附件包括 `portguard-<tag>-<target>.tar.gz`（包含 `portguard`、`pgctl` 和 README），以及单独的二进制文件 `portguard-<tag>-<target>` 和 `pgctl-<tag>-<target>`，每个附件都有对应的 `.sha256` 文件。target 为 `x86_64-unknown-linux-musl` 或 `aarch64-unknown-linux-musl`。单独下载的二进制需要先 `chmod +x`。
 
 ## 测试
 

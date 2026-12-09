@@ -52,11 +52,17 @@ jobs:
           TARGET: ${{ matrix.target }}
         run: |
           name="portguard-${TAG}-${TARGET}"
-          mkdir -p "dist/${name}"
-          cp target/${TARGET}/release/portguard target/${TARGET}/release/pgctl README.md "dist/${name}/"
-          file "dist/${name}/portguard"
-          tar -C dist -czf "dist/${name}.tar.gz" "${name}"
+          mkdir -p "pkg/${name}" dist
+          cp target/${TARGET}/release/portguard target/${TARGET}/release/pgctl README.md "pkg/${name}/"
+          file "pkg/${name}/portguard"
+          tar -C pkg -czf "dist/${name}.tar.gz" "${name}"
           (cd dist && sha256sum "${name}.tar.gz" > "${name}.tar.gz.sha256")
+          # Also publish each binary on its own so pgctl shows up as a
+          # separate download on the release page.
+          for bin in portguard pgctl; do
+            cp "target/${TARGET}/release/${bin}" "dist/${bin}-${TAG}-${TARGET}"
+            (cd dist && sha256sum "${bin}-${TAG}-${TARGET}" > "${bin}-${TAG}-${TARGET}.sha256")
+          done
 
       - uses: actions/upload-artifact@v4
         with:
@@ -64,6 +70,8 @@ jobs:
           path: |
             dist/*.tar.gz
             dist/*.sha256
+            dist/portguard-${{ github.ref_name }}-${{ matrix.target }}
+            dist/pgctl-${{ github.ref_name }}-${{ matrix.target }}
 
   release:
     needs: build
