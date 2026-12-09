@@ -12,6 +12,8 @@ use std::str::FromStr;
 use crate::types::{Config, Mac, Mode, Net, PortConfig, Rule, SampleConfig};
 
 pub const CONFIG_PATH: &str = "/etc/portguard/config.yaml";
+/// Start of the load warning for a blacklist entry that had already expired.
+pub const EXPIRED_WARNING: &str = "dropped expired blacklist entry";
 
 /// Result of a successful load: the config, the file hash and warnings
 /// (e.g. protected port mode corrected, expired entries dropped).
@@ -210,7 +212,7 @@ pub fn parse(text: &str, now: chrono::DateTime<chrono::Utc>) -> Result<(Config, 
                 bail!("{at}.blacklist[{}]: mac_only port cannot have IP rules", i + 1);
             }
             if rule.expires_at.is_some_and(|t| t <= now) {
-                warnings.push(format!("{at}: dropped expired blacklist entry {}", rule.value()));
+                warnings.push(format!("{at}: {EXPIRED_WARNING} {}", rule.value()));
                 continue;
             }
             if !pc.blacklist.iter().any(|x| x.value() == rule.value()) {

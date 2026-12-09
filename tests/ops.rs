@@ -1,0 +1,297 @@
+//! Command-logic tests: Core + MemoryBackend + a fake system, no root needed.
+
+use anyhow::Result;
+use portguard::backend::{Backend, ChainCounters, MemoryBackend};
+use portguard::conntrack::{Conn, TCP};
+use portguard::ops::{Caller, Core, Sys};
+use portguard::procfs::Protos;
+use portguard::proto::*;
+use portguard::samples::Samples;
+use portguard::state::State;
+use portguard::types::{Mac, Mode};
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+use std::net::Ipv4Addr;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+#[derive(Default)]
+struct FakeSys {
+    conns: Vec<Conn>,
+    killed: RefCell<Vec<Conn>>,
+    arp: Vec<(Ipv4Addr, Mac)>,
+    gateways: Vec<Mac>,
+    counters: RefCell<BTreeMap<u16, ChainCounters>>,
+}
+
+impl Sys for FakeSys {
+    fn listening(&self) -> BTreeMap<u16, Protos> {
+        BTreeMap::from([(
+            80,
+            Protos {
+                tcp: true,
+                udp: false,
+            },
+        )])
+    }
+    fn conns(&self) -> Result<Vec<Conn>> {
+        Ok(self.conns.clone())
+    }
+    fn kill(&self, c: &Conn) -> Result<()> {
+        self.killed.borrow_mut().push(*c);
+        Ok(())
+    }
+    fn arp(&self) -> Vec<(Ipv4Addr, Mac)> {
+        self.arp.clone()
+    }
+    fn gateway_macs(&self) -> Vec<Mac> {
+        self.gateways.clone()
+    }
+    fn counters(&self) -> Result<BTreeMap<u16, ChainCounters>> {
+        Ok(self.counters.borrow().clone())
+    }
+}
+
+const CFG: &str =
+    "default_mode: monitor\nports:\n  3306:\n    mode: deny\n    whitelist: [{ ip: 10.0.0.1 }]\n";
+const GW: &str = "00:00:5e:00:01:01";
+
+fn conn(src: [u8; 4], dport: u16) -> Conn {
+    Conn {
+        proto: TCP,
+        src: src.into(),
+        dst: [10, 0, 0, 100].into(),
+        sport: 40000,
+        dport,
+    }
+}
+
+fn setup(sys: FakeSys) -> (tempfile::TempDir, Core<MemoryBackend, FakeSys>) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.yaml");
+    std::fs::write(&path, CFG).unwrap();
+    let (state, _) = State::start(path, MemoryBackend::default(), vec![80]).unwrap();
+    let samples = Arc::new(Mutex::new(Samples::new(100, Duration::from_secs(3600))));
+    let mut core = Core::new(state, sys, samples);
+    core.tick(); // picks up gateway MACs
+    (dir, core)
+}
+
+fn admin() -> Caller {
+    Caller {
+        uid: 0,
+        user: "root".into(),
+        level: Level::Admin,
+    }
+}
+
+fn ip(s: &str) -> Target {
+    Target::Ip(s.parse().unwrap())
+}
+
+fn add(
+    core: &mut Core<MemoryBackend, FakeSys>,
+    port: u16,
+    kind: ListKind,
+    t: Target,
+    force: bool,
+) -> Response {
+    let req = Request::ListAdd {
+        port,
+        kind,
+        target: t,
+        comment: None,
+        ttl_secs: None,
+        keep_established: false,
+        force,
+    };
+    core.handle(&admin(), req)
+}
+
+#[test]
+fn set_mode_rules() {
+    let (_d, mut c) = setup(FakeSys {
+        conns: vec![conn([192, 168, 1, 5], 8080), conn([10, 0, 0, 100], 8080)],
+        ..Default::default()
+    });
+    let r = c.handle(
+        &admin(),
+        Request::SetMode {
+            port: 22,
+            mode: Mode::Deny,
+            force: true,
+            keep_established: false,
+        },
+    );
+    assert!(!r.ok && r.error.unwrap().contains("protected"));
+    // Empty whitelist in deny mode needs --force.
+    let r = c.handle(
+        &admin(),
+        Request::SetMode {
+            port: 8080,
+            mode: Mode::Deny,
+            force: false,
+            keep_established: false,
+        },
+    );
+    assert!(!r.ok && r.need_force);
+    let r = c.handle(
+        &admin(),
+        Request::SetMode {
+            port: 8080,
+            mode: Mode::Deny,
+            force: true,
+            keep_established: false,
+        },
+    );
+    assert!(r.ok, "{r:?}");
+    assert_eq!(c.state.config.port_mode(8080), Mode::Deny);
+    // The external connection is cut, the local one (src == dst) is not.
+    assert_eq!(c.sys.killed.borrow().len(), 1);
+    // Switching away from deny with a non-empty whitelist needs --force.
+    let r = c.handle(
+        &admin(),
+        Request::SetMode {
+            port: 3306,
+            mode: Mode::Allow,
+            force: false,
+            keep_established: false,
+        },
+    );
+    assert!(r.need_force && r.error.unwrap().contains("10.0.0.1"));
+}
+
+#[test]
+fn whitelist_add_rm() {
+    let mac: Mac = "aa:bb:cc:dd:ee:ff".parse().unwrap();
+    let sys = FakeSys {
+        conns: vec![conn([10, 0, 0, 1], 3306), conn([10, 0, 0, 2], 3306)],
+        arp: vec![(Ipv4Addr::new(10, 0, 0, 2), mac)],
+        gateways: vec![GW.parse().unwrap()],
+        ..Default::default()
+    };
+    let (_d, mut c) = setup(sys);
+    assert!(!add(&mut c, 80, ListKind::Whitelist, ip("1.2.3.4"), false).ok);
+    let r = add(
+        &mut c,
+        3306,
+        ListKind::Whitelist,
+        Target::Mac(GW.parse().unwrap()),
+        false,
+    );
+    assert!(r.error.unwrap().contains("gateway"));
+    assert!(add(&mut c, 3306, ListKind::Whitelist, Target::Mac(mac), false).ok);
+    let r = add(&mut c, 3306, ListKind::Whitelist, ip("10.0.0.1"), false);
+    assert!(r.ok && r.messages[0].contains("already exists"));
+    // Overlapping CIDR is rejected by the plan.
+    assert!(!add(&mut c, 3306, ListKind::Whitelist, ip("10.0.0.0/24"), false).ok);
+    let r = c.handle(
+        &admin(),
+        Request::ListRm {
+            port: 3306,
+            kind: ListKind::Whitelist,
+            sel: Selector::Index(1),
+            keep_established: false,
+        },
+    );
+    assert!(
+        r.ok && r
+            .messages
+            .iter()
+            .any(|m| m.contains("removed #1") && m.contains("10.0.0.1"))
+    );
+    // Only 10.0.0.1 lost access; 10.0.0.2 is still allowed by its MAC.
+    assert_eq!(*c.sys.killed.borrow(), vec![conn([10, 0, 0, 1], 3306)]);
+    let on_disk = portguard::config::load(&c.state.path).unwrap();
+    assert_eq!(on_disk.config.ports[&3306].whitelist.len(), 1);
+}
+
+#[test]
+fn blacklist_protected_port_and_ttl() {
+    let sys = FakeSys {
+        conns: vec![conn([203, 0, 113, 7], 22)],
+        ..Default::default()
+    };
+    let (_d, mut c) = setup(sys);
+    assert!(!add(&mut c, 3306, ListKind::Blacklist, ip("1.2.3.4"), false).ok);
+    let r = add(&mut c, 22, ListKind::Blacklist, ip("203.0.113.0/24"), false);
+    assert!(r.need_force, "{r:?}");
+    assert!(add(&mut c, 22, ListKind::Blacklist, ip("203.0.113.0/24"), true).ok);
+    assert_eq!(c.sys.killed.borrow().len(), 1);
+    let req = Request::ListAdd {
+        port: 80,
+        kind: ListKind::Blacklist,
+        target: ip("198.51.100.1"),
+        comment: Some("scanner".into()),
+        ttl_secs: Some(3600),
+        keep_established: true,
+        force: false,
+    };
+    assert!(c.handle(&admin(), req).ok);
+    let r = c.handle(
+        &admin(),
+        Request::ListLs {
+            port: 80,
+            kind: ListKind::Blacklist,
+        },
+    );
+    let Some(Data::Rules { rules, .. }) = r.data else {
+        panic!("{r:?}")
+    };
+    assert!(rules[0].expires_at.is_some() && rules[0].comment.as_deref() == Some("scanner"));
+}
+
+#[test]
+fn sampling_and_stats() {
+    let (_d, mut c) = setup(FakeSys::default());
+    assert_eq!(
+        c.state.backend.current().unwrap().ports[&80].sample,
+        Some(100)
+    );
+    assert!(!c.handle(&admin(), Request::SampleDisable { port: 3306 }).ok);
+    assert!(
+        c.handle(&admin(), Request::SampleRate { port: 80, rate: 0 })
+            .ok
+    );
+    assert_eq!(
+        c.state.backend.current().unwrap().ports[&80].sample,
+        Some(0)
+    );
+    // Counters survive the full replace caused by disabling sampling.
+    c.sys
+        .counters
+        .borrow_mut()
+        .insert(80, ChainCounters { hit: 2, miss: 10 });
+    assert!(c.handle(&admin(), Request::SampleDisable { port: 80 }).ok);
+    assert_eq!(c.state.backend.current().unwrap().ports[&80].sample, None);
+    c.sys
+        .counters
+        .borrow_mut()
+        .insert(80, ChainCounters { hit: 0, miss: 1 });
+    let r = c.handle(&admin(), Request::Stats { port: Some(80) });
+    let Some(Data::Stats { stats }) = r.data else {
+        panic!("{r:?}")
+    };
+    assert_eq!(
+        (stats[0].allowed, stats[0].dropped, stats[0].blacklisted),
+        (11, 2, 2)
+    );
+    assert!(!c.handle(&admin(), Request::Stats { port: Some(9999) }).ok);
+}
+
+#[test]
+fn list_and_config_get() {
+    let (_d, mut c) = setup(FakeSys::default());
+    let r = c.handle(&admin(), Request::List);
+    let Some(Data::Ports { ports }) = r.data else {
+        panic!()
+    };
+    let p: Vec<(u16, bool)> = ports.iter().map(|p| (p.port, p.open)).collect();
+    assert_eq!(p, vec![(22, false), (80, true), (3306, false)]);
+    let r = c.handle(&admin(), Request::ConfigGet { port: 3306 });
+    let Some(Data::Port(info)) = r.data else {
+        panic!()
+    };
+    assert_eq!((info.mode, info.whitelist.len()), (Mode::Deny, 1));
+    assert!(Request::Reload.is_admin() && !Request::List.is_admin());
+}

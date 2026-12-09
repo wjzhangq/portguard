@@ -1,0 +1,138 @@
+//! NFLOG receiver for monitor-mode samples (PRD 7.2). The kernel sends a
+//! copy of each logged packet header; the packet itself is not delayed.
+
+use anyhow::{Context, Result};
+use std::net::Ipv4Addr;
+use std::os::fd::{AsRawFd, OwnedFd};
+
+use crate::backend::LOG_PREFIX;
+use crate::netlink::{self as nl, Attrs};
+use crate::types::Mac;
+
+const NFNL_SUBSYS_ULOG: u16 = 4;
+const NFULNL_MSG_PACKET: u16 = 0;
+const NFULNL_MSG_CONFIG: u16 = 1;
+const NFULA_CFG_CMD: u16 = 1;
+const NFULA_CFG_MODE: u16 = 2;
+const NFULA_CFG_TIMEOUT: u16 = 4;
+const NFULNL_CFG_CMD_BIND: u8 = 1;
+const NFULNL_CFG_CMD_PF_BIND: u8 = 3;
+const NFULNL_COPY_PACKET: u8 = 2;
+const NFULA_HWADDR: u16 = 8;
+const NFULA_PAYLOAD: u16 = 9;
+const NFULA_PREFIX: u16 = 10;
+const AF_INET: u8 = libc::AF_INET as u8;
+
+/// One logged new connection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Event {
+    pub port: u16,
+    pub src: Ipv4Addr,
+    pub mac: Option<Mac>,
+    /// Hit the blacklist (and was dropped).
+    pub blacklisted: bool,
+}
+
+pub struct Listener {
+    fd: OwnedFd,
+}
+
+impl Listener {
+    /// Bind to `group`. Fails if another process already owns the group.
+    pub fn bind(group: u16) -> Result<Self> {
+        let fd = nl::open().context("open NFLOG socket")?;
+        let cfg = |family: u8, res: u16, a: Attrs| {
+            let ty = NFNL_SUBSYS_ULOG << 8 | NFULNL_MSG_CONFIG;
+            nl::request(&fd, ty, 0, family, res, &a.0)
+        };
+        // PF_BIND is required before kernel 3.17 and harmless (or EEXIST/EBUSY) after.
+        let _ = cfg(
+            AF_INET,
+            0,
+            Attrs::new().bytes(NFULA_CFG_CMD, &[NFULNL_CFG_CMD_PF_BIND]),
+        );
+        cfg(
+            libc::AF_UNSPEC as u8,
+            group,
+            Attrs::new().bytes(NFULA_CFG_CMD, &[NFULNL_CFG_CMD_BIND]),
+        )
+        .with_context(|| format!("bind NFLOG group {group}"))?;
+        let mut mode = 128u32.to_be_bytes().to_vec(); // copy_range: headers only
+        mode.extend_from_slice(&[NFULNL_COPY_PACKET, 0]);
+        cfg(
+            libc::AF_UNSPEC as u8,
+            group,
+            Attrs::new().bytes(NFULA_CFG_MODE, &mode),
+        )
+        .context("set NFLOG copy mode")?;
+        // Flush after 0.1 s instead of the default 1 s.
+        cfg(
+            libc::AF_UNSPEC as u8,
+            group,
+            Attrs::new().be32(NFULA_CFG_TIMEOUT, 10),
+        )
+        .context("set NFLOG timeout")?;
+        let size: libc::c_int = 1 << 20;
+        unsafe {
+            libc::setsockopt(
+                fd.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_RCVBUF,
+                &size as *const _ as *const libc::c_void,
+                std::mem::size_of::<libc::c_int>() as u32,
+            );
+        }
+        Ok(Self { fd })
+    }
+
+    /// Block until the next batch of messages and return the parsed events.
+    /// Buffer overruns (ENOBUFS) lose samples, which is acceptable.
+    pub fn recv(&self) -> Result<Vec<Event>> {
+        let mut buf = vec![0u8; 1 << 16];
+        loop {
+            let n = unsafe {
+                libc::recv(
+                    self.fd.as_raw_fd(),
+                    buf.as_mut_ptr() as *mut _,
+                    buf.len(),
+                    0,
+                )
+            };
+            if n < 0 {
+                let e = std::io::Error::last_os_error();
+                match e.raw_os_error() {
+                    Some(libc::EINTR) | Some(libc::ENOBUFS) => continue,
+                    _ => return Err(anyhow::Error::from(e).context("recv NFLOG")),
+                }
+            }
+            let ty = NFNL_SUBSYS_ULOG << 8 | NFULNL_MSG_PACKET;
+            return Ok(nl::decode_msgs(&buf[..n as usize])
+                .iter()
+                .filter(|r| r.ty == ty)
+                .filter_map(|r| parse_packet(&r.data))
+                .collect());
+        }
+    }
+}
+
+/// Parse an NFULNL_MSG_PACKET payload (attributes after nfgenmsg).
+pub fn parse_packet(data: &[u8]) -> Option<Event> {
+    let a = nl::parse_attrs(data);
+    let prefix = nl::attr_str(&a, NFULA_PREFIX)?;
+    let (port, kind) = prefix.strip_prefix(LOG_PREFIX)?.split_once(':')?;
+    let ip = nl::attr(&a, NFULA_PAYLOAD)?;
+    if ip.len() < 20 || ip[0] >> 4 != 4 {
+        return None;
+    }
+    // struct nfulnl_msg_packet_hw { __be16 hw_addrlen; __u16 pad; __u8 hw_addr[8]; }
+    let mac = nl::attr(&a, NFULA_HWADDR).and_then(|h| {
+        (h.len() >= 10 && u16::from_be_bytes([h[0], h[1]]) == 6)
+            .then(|| Mac(h[4..10].try_into().unwrap()))
+    });
+    Some(Event {
+        port: port.parse().ok()?,
+        src: Ipv4Addr::new(ip[12], ip[13], ip[14], ip[15]),
+        mac,
+        blacklisted: kind == "b",
+    })
+}

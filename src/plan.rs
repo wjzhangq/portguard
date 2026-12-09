@@ -20,6 +20,9 @@ pub struct PortPlan {
     /// Whitelist entries in `deny` mode, blacklist entries otherwise.
     pub ips: BTreeMap<Net, Entry>,
     pub macs: BTreeMap<Mac, Entry>,
+    /// NFLOG sampling in `monitor` mode: `Some(rate)` per second, 0 means
+    /// unlimited; `None` means no log rules.
+    pub sample: Option<u32>,
 }
 
 impl PortPlan {
@@ -61,6 +64,7 @@ impl Plan {
                 mac_only,
                 ips: BTreeMap::new(),
                 macs: BTreeMap::new(),
+                sample: (mode == Mode::Monitor).then_some(cfg.sample.rate),
             };
             for r in rules {
                 if r.expires_at.is_some_and(|t| t <= now) {
@@ -91,7 +95,9 @@ impl Plan {
                 .ports
                 .iter()
                 .zip(&other.ports)
-                .all(|((pa, a), (pb, b))| pa == pb && a.mode == b.mode && a.mac_only == b.mac_only)
+                .all(|((pa, a), (pb, b))| {
+                    pa == pb && a.mode == b.mode && a.mac_only == b.mac_only && a.sample == b.sample
+                })
     }
 
     /// Drop entries that expired by `now` (the kernel already removed them).

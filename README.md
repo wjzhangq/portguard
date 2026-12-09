@@ -2,7 +2,7 @@
 
 基于 nftables 的 Linux 入站端口访问控制守护进程（仅 IPv4）。每个端口可单独设置放行策略，通过白名单/黑名单按 IP、CIDR 或 MAC 控制访问，并提供流量统计和来源采样。
 
-> **开发状态：** 项目处于早期阶段（见 [prd.md](prd.md) 第 8 节开发计划）。目前已完成配置加载/校验/原子写回、netlink 通信、规则计划、nftables 后端，以及带回滚的提交/重载逻辑（见下文“架构”）。守护进程 `portguard` 和命令行工具 `pgctl` 尚未实现，当前只输出版本号。下文中的命令为规划中的接口。
+> **开发状态：** 守护进程 `portguard run` 和命令行工具 `pgctl` 已实现 PRD 中的全部命令，包括连接统计、monitor 采样、conntrack 断连和按组授权。仍属早期版本，生产使用前请先在测试机上验证。
 
 ## 特性
 
@@ -29,7 +29,7 @@
 ## 架构
 
 ```
-pgctl ──Unix socket──▶ portguard 守护进程（待实现）
+pgctl ──Unix socket──▶ portguard 守护进程（src/daemon.rs、src/ops.rs）
                           │
                           ▼
                  State（src/state.rs）        配置文件
@@ -51,7 +51,14 @@ pgctl ──Unix socket──▶ portguard 守护进程（待实现）
 | `plan.rs` | 由配置和监听端口算出每个端口的模式与名单；剔除已过期条目，拒绝重叠的 IP 范围 |
 | `backend/` | `Backend` trait：把 `Plan` 应用到内核，失败时之前的规则保持生效 |
 | `netlink.rs` | 手写 `NETLINK_NETFILTER` 批量消息编码与收发，不依赖 libnftnl |
-| `state.rs` | 当前配置、文件哈希和后端；实现提交、重载、监听端口变更 |
+| `state.rs` | 当前配置、文件哈希和后端；实现提交、重载、监听端口变更、采样开关 |
+| `ops.rs` | pgctl 命令的校验与执行：模式切换、名单增删、`--force` 确认、conntrack 断连、统计累计、审计日志 |
+| `daemon.rs` | tokio 主循环：Unix socket 服务、每 2 秒轮询、信号处理、NFLOG 采样线程 |
+| `proto.rs` | pgctl 与守护进程之间的 JSON 协议（每个连接一行请求、一行响应） |
+| `auth.rs` | `SO_PEERCRED` 取 uid，按 NSS 查询用户组，判定只读/管理权限 |
+| `procfs.rs` | 从 `/proc` 读取监听端口、默认网关、ARP 表、全局 IPv6 地址 |
+| `conntrack.rs` | ctnetlink：列出和删除 IPv4 连接跟踪记录 |
+| `nflog.rs` / `samples.rs` | NFLOG group 100 接收采样报文；内存中按端口、IP/MAC 聚合，LRU 淘汰 |
 
 ### 内核规则结构
 
@@ -68,7 +75,11 @@ table ip portguard
     allow/monitor：ip saddr @p<端口>_block_ip drop
                   ether saddr @p<端口>_block_mac drop
                   accept
+    monitor 端口在每条判定规则前另加一条只记录的规则：
+                  [limit rate N/second] log prefix "pg:<端口>:a|b" group 100
 ```
+
+- 记录规则不带判定，限速未命中时报文继续走后面的判定规则，采样不影响放行/拒绝。
 
 - 受管端口 = 配置中的端口 ∪ `protected_ports` ∪ 当前监听端口。
 - IP 集合为 interval set，支持 CIDR；黑名单集合带 timeout 标志，过期由内核完成。
@@ -76,7 +87,7 @@ table ip portguard
 
 ### 下发与一致性
 
-- **整表替换**：端口集合或模式变化时，在一个 netlink 事务中依次发送“新建表、删除表、新建表及全部链/集合/规则”。任一消息失败，内核放弃整个事务，旧表继续生效。整表替换会把计数器清零。
+- **整表替换**：端口集合或模式变化时，在一个 netlink 事务中依次发送“新建表、删除表、新建表及全部链/集合/规则”。任一消息失败，内核放弃整个事务，旧表继续生效。整表替换会把内核计数器清零，守护进程在替换前读取计数器并累加，`pgctl stats` 的数值不受影响（守护进程重启后清零）。
 - **增量更新**：端口和模式都不变时，只发送集合元素的删除和新增，不重建链，计数器保留。增量失败（例如元素恰在此时过期）时自动改用整表替换。
 - **提交顺序**：`commit` 先校验修改后的配置，再下发内核，最后写盘。写盘失败（包括文件被手工修改）时重新下发旧规则，然后返回错误，内核与文件保持一致。
 - **重载**：`reload` 读取文件、计算并下发；任一步失败都保留当前策略。
@@ -117,7 +128,7 @@ sudo portguard install-service --enable  # 安装 systemd 服务
 3. 写入 `/etc/systemd/system/portguard.service`，已存在时需加 `--force`。
 4. 执行 `systemctl daemon-reload`；加 `--enable` 时再执行 `systemctl enable`，不会立即启动。
 
-可用 `--config`、`--bin`（默认为当前可执行文件）、`--unit-dir` 修改路径。服务的启动命令为 `portguard run --config <配置路径>`。`run` 目前只校验配置后退出，守护进程实现前不要启动该服务。
+可用 `--config`、`--bin`（默认为当前可执行文件）、`--unit-dir` 修改路径。服务的启动命令为 `portguard run --config <配置路径>`。启动服务：`sudo systemctl start portguard`。
 
 ## 发布
 
@@ -136,7 +147,7 @@ Release 附件为 `portguard-<tag>-<target>.tar.gz`（包含 `portguard`、`pgct
 cargo test
 ```
 
-默认测试覆盖配置校验、netlink 编码、规则计划、批量消息构造，以及基于 `MemoryBackend` 的提交/回滚/重载策略测试（`tests/policy.rs`），不需要 root，也不会修改系统规则。
+默认测试覆盖配置校验、netlink 编码、规则计划、批量消息构造、/proc 解析、采样聚合，基于 `MemoryBackend` 的提交/回滚/重载策略测试（`tests/policy.rs`），以及使用模拟 conntrack/ARP/计数器的命令逻辑测试（`tests/ops.rs`），不需要 root，也不会修改系统规则。
 
 真实内核测试（`tests/kernel.rs`）会创建和删除 nftables 表，默认跳过。请在独立网络命名空间中以 root 运行，避免影响宿主机防火墙：
 
@@ -192,7 +203,7 @@ ports:
 - 文件被手工修改但未 reload 时，守护进程拒绝写回，避免覆盖手工修改。
 - 字段与校验规则详见 [prd.md](prd.md) 第 3 节。
 
-## 已规划的 pgctl 命令（待实现）
+## pgctl 命令
 
 ### 查询
 
@@ -240,5 +251,18 @@ pgctl sample rate PORT RATE     # 0 表示不限速
 ```
 
 采样仅适用于 `monitor` 模式，数据只保存在内存中。
+
+所有命令都支持 `--socket PATH`（默认 `/run/portguard/portguard.sock`）和 `--json`（输出原始响应）。需要确认的操作（删除名单的模式切换、空白名单的 deny、封禁网关 MAC、封禁受保护端口上已建立连接的来源）会列出影响并以退出码 1 返回，加 `--force` 后执行。
+
+## 运行时行为
+
+- **监听端口**：每 2 秒读取 `/proc/net/{tcp,tcp6,udp,udp6}`。只绑定在回环地址上的 socket 不计入；位于 `ip_local_port_range` 内的未连接 UDP socket 视为客户端 socket（如 DNS 查询）不计入，避免受管端口频繁变化。
+- **黑名单过期**：内核按 timeout 删除元素；守护进程发现配置中有已过期条目时写回配置文件将其删除。文件被手工修改且未 reload 时跳过写回，reload 后再处理。
+- **断开已建立连接**：通过 ctnetlink 删除 conntrack 记录。MAC 规则按 `/proc/net/arp` 把 MAC 换算成 IP 后匹配。源地址为回环地址或等于目的地址的本机连接不处理。受保护端口的检查只在向受保护端口添加黑名单时进行。
+- **采样**：NFLOG group 固定为 100。group 已被其他程序占用时守护进程照常运行，只记录警告并关闭采样。`pgctl sample enable/disable/rate` 的设置只在内存中，reload 后保留，守护进程重启后恢复为配置文件中的 `sample.rate`。
+- **权限**：每次请求按调用方 uid 重新查询用户组。单个请求不超过 16 KiB、5 秒内必须发送完毕；每个 uid 最多 4 个并发连接，总计 64 个。
+- **审计**：修改类命令和被拒绝的请求以 `audit` target 写入日志，包含 uid、用户名、命令以及端口修改前后的规则。
+- **信号**：SIGHUP 重新加载配置；SIGTERM/SIGINT 删除 `ip portguard` 表后退出。守护进程崩溃（包括 SIGKILL）时规则保留，下次启动时整表替换。
+- **日志级别**：取配置中的 `log_level`，可用环境变量 `RUST_LOG` 覆盖。修改 `log_level` 或 `socket` 需要重启守护进程。
 
 详细说明见 [prd.md](prd.md) 第 6 节 CLI 工具。

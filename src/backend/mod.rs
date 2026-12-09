@@ -10,7 +10,10 @@ mod memory;
 mod nft;
 
 pub use memory::MemoryBackend;
-pub use nft::{diff_batch, full_batch, NftBackend, TABLE};
+pub use nft::{
+    diff_batch, full_batch, read_counters, ChainCounters, NftBackend, LOG_PREFIX, NFLOG_GROUP,
+    TABLE,
+};
 
 pub trait Backend {
     /// Make the kernel match `plan`. On error the previously applied state

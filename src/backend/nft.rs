@@ -12,6 +12,10 @@ use crate::plan::{Entry, Plan, PortPlan};
 use crate::types::Mode;
 
 pub const TABLE: &str = "portguard";
+/// NFLOG group used for monitor-mode samples.
+pub const NFLOG_GROUP: u16 = 100;
+/// Log prefix `pg:<port>:a` (accepted) or `pg:<port>:b` (blacklisted).
+pub const LOG_PREFIX: &str = "pg:";
 const NFT_META_IIFTYPE: u32 = 8;
 const ARPHRD_ETHER: u16 = 1;
 
@@ -88,22 +92,48 @@ fn port_rules(
         Mode::Deny => (nl::NF_ACCEPT, nl::NF_DROP),
         _ => (nl::NF_DROP, nl::NF_ACCEPT),
     };
+    // Monitor sampling: a log-only rule (no verdict) before each verdict
+    // rule, so a limit miss falls through to the verdict instead of skipping it.
+    let log = |kind: &str, port: u16| -> Option<Attrs> {
+        let rate = pp.sample?;
+        let l = if rate > 0 {
+            ex::limit(rate)
+        } else {
+            Attrs::new()
+        };
+        Some(l.append(ex::log(NFLOG_GROUP, &format!("{LOG_PREFIX}{port}:{kind}"))))
+    };
+    let port: u16 = chain[1..].parse().unwrap_or(0);
     let mut v = Vec::new();
     if pp.has_ip_rule() {
-        let e = ex::payload(nl::NFT_PAYLOAD_NETWORK_HEADER, 12, 4)
-            .append(ex::lookup(ip, ids.0))
-            .append(ex::counter())
-            .append(ex::verdict(hit));
-        v.push(rule(chain, e, "ip saddr"));
+        let m = || ex::payload(nl::NFT_PAYLOAD_NETWORK_HEADER, 12, 4).append(ex::lookup(ip, ids.0));
+        if let Some(l) = log("b", port) {
+            v.push(rule(chain, m().append(l), "ip saddr log"));
+        }
+        v.push(rule(
+            chain,
+            m().append(ex::counter()).append(ex::verdict(hit)),
+            "ip saddr",
+        ));
     }
     // Only read the link-layer source on Ethernet interfaces.
-    let e = ex::meta(NFT_META_IIFTYPE)
-        .append(ex::cmp(nl::NFT_CMP_EQ, &ARPHRD_ETHER.to_ne_bytes()))
-        .append(ex::payload(nl::NFT_PAYLOAD_LL_HEADER, 6, 6))
-        .append(ex::lookup(mac, ids.1))
-        .append(ex::counter())
-        .append(ex::verdict(hit));
-    v.push(rule(chain, e, "ether saddr"));
+    let m = || {
+        ex::meta(NFT_META_IIFTYPE)
+            .append(ex::cmp(nl::NFT_CMP_EQ, &ARPHRD_ETHER.to_ne_bytes()))
+            .append(ex::payload(nl::NFT_PAYLOAD_LL_HEADER, 6, 6))
+            .append(ex::lookup(mac, ids.1))
+    };
+    if let Some(l) = log("b", port) {
+        v.push(rule(chain, m().append(l), "ether saddr log"));
+    }
+    v.push(rule(
+        chain,
+        m().append(ex::counter()).append(ex::verdict(hit)),
+        "ether saddr",
+    ));
+    if let Some(l) = log("a", port) {
+        v.push(rule(chain, l, "log"));
+    }
     v.push(rule(
         chain,
         ex::counter().append(ex::verdict(miss)),
@@ -292,6 +322,57 @@ impl Backend for NftBackend {
     }
 }
 
+/// Packet counts of one port chain: rules that matched a set (`hit`) and
+/// the final default rule (`miss`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ChainCounters {
+    pub hit: u64,
+    pub miss: u64,
+}
+
+/// Read the counters of every `p<port>` chain in the portguard table.
+pub fn read_counters() -> Result<std::collections::BTreeMap<u16, ChainCounters>> {
+    let fd = nl::open_with_timeout(2)?;
+    let ty = (nl::NFNL_SUBSYS_NFTABLES as u16) << 8 | nl::NFT_MSG_GETRULE;
+    let attrs = Attrs::new().str(nl::NFTA_RULE_TABLE, TABLE);
+    let resp = nl::request(&fd, ty, nl::NLM_F_DUMP, nl::NFPROTO_IPV4, 0, &attrs.0)?;
+    let mut out = std::collections::BTreeMap::new();
+    for r in resp {
+        let a = nl::parse_attrs(&r.data);
+        if nl::attr_str(&a, nl::NFTA_RULE_TABLE).as_deref() != Some(TABLE) {
+            continue;
+        }
+        let Some(port) = nl::attr_str(&a, nl::NFTA_RULE_CHAIN)
+            .and_then(|c| c.strip_prefix('p').and_then(|p| p.parse::<u16>().ok()))
+        else {
+            continue;
+        };
+        let Some(exprs) = nl::attr(&a, nl::NFTA_RULE_EXPRESSIONS) else {
+            continue;
+        };
+        let (mut lookup, mut packets) = (false, None);
+        for (_, e) in nl::parse_attrs(exprs) {
+            let e = nl::parse_attrs(e);
+            let data = nl::attr(&e, nl::NFTA_EXPR_DATA).map(nl::parse_attrs);
+            match nl::attr_str(&e, nl::NFTA_EXPR_NAME).as_deref() {
+                Some("lookup") => lookup = true,
+                Some("counter") => {
+                    packets = data.and_then(|d| nl::attr_be64(&d, nl::NFTA_COUNTER_PACKETS))
+                }
+                _ => {}
+            }
+        }
+        let Some(n) = packets else { continue };
+        let c: &mut ChainCounters = out.entry(port).or_default();
+        if lookup {
+            c.hit += n;
+        } else {
+            c.miss += n;
+        }
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -338,6 +419,19 @@ mod tests {
         let w = whats(&m);
         assert!(!w.contains(&"rule p5900: ip saddr"));
         assert!(w.contains(&"rule p5900: ether saddr"));
+    }
+
+    #[test]
+    fn monitor_ports_get_log_rules() {
+        let w = |y: &str| {
+            let m = full_batch(&plan(y), now());
+            m.iter().map(|m| m.what.clone()).collect::<Vec<_>>()
+        };
+        let mon = w("ports: {80: {mode: monitor}}");
+        assert!(mon.contains(&"rule p80: log".to_string()));
+        assert!(mon.contains(&"rule p80: ip saddr log".to_string()));
+        // allow ports (here protected 22) are not sampled.
+        assert!(!mon.iter().any(|x| x.starts_with("rule p22:") && x.ends_with("log")));
     }
 
     #[test]

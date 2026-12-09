@@ -1,0 +1,291 @@
+//! The `portguard run` daemon: installs the rules, serves pgctl on a Unix
+//! socket, polls /proc every 2 s, collects NFLOG samples, and removes the
+//! table on SIGTERM / SIGINT. SIGHUP reloads the config.
+
+use anyhow::{bail, Context, Result};
+use std::collections::HashMap;
+use std::io::IsTerminal;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{UnixListener, UnixStream};
+use tokio::signal::unix::{signal, SignalKind};
+use tokio::sync::Semaphore;
+
+use crate::auth;
+use crate::backend::{Backend, NftBackend, NFLOG_GROUP};
+use crate::config;
+use crate::nflog;
+use crate::ops::{Caller, Core, RealSys};
+use crate::procfs;
+use crate::proto::{Level, Request, Response, MAX_REQUEST};
+use crate::samples::Samples;
+use crate::state::State;
+
+const PID_FILE: &str = "/run/portguard/portguard.pid";
+const MAX_CONNS: usize = 64;
+const MAX_CONNS_PER_UID: usize = 4;
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+
+type Shared = Arc<Mutex<Core<NftBackend, RealSys>>>;
+
+fn init_logging(level: &str) {
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(level));
+    tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_writer(std::io::stderr)
+        .with_ansi(std::io::stderr().is_terminal())
+        .init();
+}
+
+pub fn run(path: &Path) -> Result<()> {
+    // SAFETY: geteuid has no preconditions.
+    if unsafe { libc::geteuid() } != 0 {
+        bail!("root privileges required");
+    }
+    // Validate before touching the kernel; startup refuses an invalid config.
+    let loaded = config::load(path)?;
+    init_logging(&loaded.config.log_level);
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()?
+        .block_on(serve(path.to_path_buf()))
+}
+
+async fn serve(path: PathBuf) -> Result<()> {
+    for a in procfs::global_ipv6() {
+        tracing::warn!("global IPv6 address {a}: IPv6 traffic is not filtered by portguard");
+    }
+    let backend = NftBackend::new()?;
+    let listening: Vec<u16> = procfs::listening().keys().copied().collect();
+    let (state, warnings) = State::start(path, backend, listening)?;
+    for w in &warnings {
+        tracing::warn!("{w}");
+    }
+    let sc = &state.config.sample;
+    let samples = Arc::new(Mutex::new(Samples::new(
+        sc.max_sources_per_port,
+        sc.max_age.into(),
+    )));
+    let socket = PathBuf::from(&state.config.socket);
+    let core: Shared = Arc::new(Mutex::new(Core::new(state, RealSys, samples.clone())));
+    core.lock().unwrap().tick();
+    start_nflog(samples);
+
+    let result = async {
+        let listener = bind_socket(&socket)?;
+        write_pid();
+        tracing::info!(
+            "portguard {} started, managing {} port(s), socket {}",
+            env!("CARGO_PKG_VERSION"),
+            core.lock()
+                .unwrap()
+                .state
+                .backend
+                .current()
+                .map_or(0, |p| p.ports.len()),
+            socket.display()
+        );
+        main_loop(core.clone(), listener).await
+    }
+    .await;
+
+    let _ = std::fs::remove_file(&socket);
+    let _ = std::fs::remove_file(PID_FILE);
+    // Normal exit removes the table (PRD 7.1). After a crash it stays in place.
+    let mut c = core.lock().unwrap();
+    match c.state.backend.destroy() {
+        Ok(()) => tracing::info!("removed nftables table, exiting"),
+        Err(e) => tracing::error!("remove nftables table: {e:#}"),
+    }
+    result
+}
+
+fn start_nflog(samples: Arc<Mutex<Samples>>) {
+    let listener = match nflog::Listener::bind(NFLOG_GROUP) {
+        Ok(l) => l,
+        Err(e) => {
+            tracing::warn!("sampling disabled: {e:#}");
+            return;
+        }
+    };
+    std::thread::Builder::new()
+        .name("nflog".into())
+        .spawn(move || loop {
+            match listener.recv() {
+                Ok(events) => {
+                    let now = chrono::Utc::now();
+                    let mut s = samples.lock().unwrap();
+                    events.iter().for_each(|e| s.record(e, now));
+                }
+                Err(e) => {
+                    tracing::error!("sampling stopped: {e:#}");
+                    return;
+                }
+            }
+        })
+        .expect("spawn nflog thread");
+}
+
+/// Bind the control socket with mode 0666; access is checked per request.
+fn bind_socket(path: &Path) -> Result<UnixListener> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
+    }
+    if path.exists() {
+        if std::os::unix::net::UnixStream::connect(path).is_ok() {
+            bail!(
+                "another portguard daemon is listening on {}",
+                path.display()
+            );
+        }
+        std::fs::remove_file(path)
+            .with_context(|| format!("remove stale socket {}", path.display()))?;
+    }
+    let l = UnixListener::bind(path).with_context(|| format!("bind {}", path.display()))?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o666))?;
+    Ok(l)
+}
+
+fn write_pid() {
+    if let Err(e) = std::fs::write(PID_FILE, format!("{}\n", std::process::id())) {
+        tracing::warn!("write {PID_FILE}: {e}");
+    }
+}
+
+/// Run blocking work (netlink, NSS, file I/O) on the core off the async workers.
+async fn with_core<T: Send + 'static>(
+    core: &Shared,
+    f: impl FnOnce(&mut Core<NftBackend, RealSys>) -> T + Send + 'static,
+) -> T {
+    let core = core.clone();
+    tokio::task::spawn_blocking(move || f(&mut core.lock().unwrap()))
+        .await
+        .expect("core task panicked")
+}
+
+async fn main_loop(core: Shared, listener: UnixListener) -> Result<()> {
+    let mut term = signal(SignalKind::terminate())?;
+    let mut int = signal(SignalKind::interrupt())?;
+    let mut hup = signal(SignalKind::hangup())?;
+    let mut tick = tokio::time::interval(Duration::from_secs(2));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let conns = Arc::new(Semaphore::new(MAX_CONNS));
+    let per_uid: Arc<Mutex<HashMap<u32, usize>>> = Arc::default();
+    loop {
+        tokio::select! {
+            _ = term.recv() => { tracing::info!("SIGTERM received"); return Ok(()) }
+            _ = int.recv() => { tracing::info!("SIGINT received"); return Ok(()) }
+            _ = hup.recv() => {
+                match with_core(&core, |c| c.reload()).await {
+                    Ok(w) => { w.iter().for_each(|w| tracing::warn!("{w}")); tracing::info!("config reloaded (SIGHUP)") }
+                    Err(e) => tracing::error!("reload failed, current policy kept: {e:#}"),
+                }
+            }
+            _ = tick.tick() => { with_core(&core, |c| c.tick()).await; }
+            r = listener.accept() => {
+                let (stream, _) = match r {
+                    Ok(s) => s,
+                    Err(e) => { tracing::warn!("accept: {e}"); continue }
+                };
+                let Ok(permit) = conns.clone().try_acquire_owned() else {
+                    tracing::warn!("too many connections, dropping one");
+                    continue;
+                };
+                let (core, per_uid) = (core.clone(), per_uid.clone());
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    if let Err(e) = client(core, per_uid, stream).await {
+                        tracing::debug!("client: {e:#}");
+                    }
+                });
+            }
+        }
+    }
+}
+
+/// Decrements the per-uid connection count when dropped.
+struct UidSlot(Arc<Mutex<HashMap<u32, usize>>>, u32);
+
+impl Drop for UidSlot {
+    fn drop(&mut self) {
+        let mut m = self.0.lock().unwrap();
+        if let Some(n) = m.get_mut(&self.1) {
+            *n -= 1;
+            if *n == 0 {
+                m.remove(&self.1);
+            }
+        }
+    }
+}
+
+async fn reply(stream: &mut UnixStream, r: &Response) -> Result<()> {
+    let mut line = serde_json::to_vec(r)?;
+    line.push(b'\n');
+    stream.write_all(&line).await?;
+    Ok(())
+}
+
+async fn client(
+    core: Shared,
+    per_uid: Arc<Mutex<HashMap<u32, usize>>>,
+    mut stream: UnixStream,
+) -> Result<()> {
+    let uid = stream.peer_cred()?.uid();
+    let slot = {
+        let mut m = per_uid.lock().unwrap();
+        let n = m.entry(uid).or_default();
+        (*n < MAX_CONNS_PER_UID).then(|| {
+            *n += 1;
+            UidSlot(per_uid.clone(), uid)
+        })
+    };
+    let Some(_slot) = slot else {
+        return reply(
+            &mut stream,
+            &Response::err("too many concurrent connections"),
+        )
+        .await;
+    };
+    let mut line = Vec::new();
+    let read = async {
+        let mut r = BufReader::new((&mut stream).take(MAX_REQUEST as u64 + 1));
+        r.read_until(b'\n', &mut line).await
+    };
+    match tokio::time::timeout(REQUEST_TIMEOUT, read).await {
+        Ok(Ok(_)) => {}
+        Ok(Err(e)) => return Err(e.into()),
+        Err(_) => return reply(&mut stream, &Response::err("request timed out")).await,
+    }
+    if line.len() > MAX_REQUEST {
+        return reply(&mut stream, &Response::err("request too large")).await;
+    }
+    let req: Request = match serde_json::from_slice(&line) {
+        Ok(r) => r,
+        Err(e) => return reply(&mut stream, &Response::err(format!("invalid request: {e}"))).await,
+    };
+    let resp = with_core(&core, move |c| {
+        // Groups are resolved per request, so membership changes apply at once.
+        let (rg, ag) = (c.state.config.read_group.clone(), c.state.config.admin_group.clone());
+        let (user, level) = auth::level(uid, &rg, &ag);
+        let need = if req.is_admin() { Level::Admin } else { Level::Read };
+        if level < need {
+            let groups = match (need, rg.is_empty(), ag.is_empty()) {
+                (Level::Admin, _, true) | (_, true, true) => "only root is allowed".to_string(),
+                (Level::Admin, _, false) => format!("join group {ag}"),
+                (_, false, false) => format!("join group {rg} or {ag}"),
+                (_, true, false) => format!("join group {ag}"),
+                (_, false, true) => format!("join group {rg}"),
+            };
+            tracing::warn!(target: "audit", uid, user = %user, "{req:?} -> refused: permission denied");
+            return Response::err(format!("permission denied, {groups}"));
+        }
+        c.handle(&Caller { uid, user, level }, req)
+    })
+    .await;
+    reply(&mut stream, &resp).await
+}

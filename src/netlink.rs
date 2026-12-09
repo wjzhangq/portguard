@@ -512,6 +512,15 @@ pub const CT_STATE_NEW: u32 = 1 << 3;
 
 /// Generic expression builders. Each returns one NFTA_LIST_ELEM, so a rule
 /// body is built by `append`-ing them in order.
+pub const NFT_MSG_GETRULE: u16 = 7;
+pub const NFTA_LOG_GROUP: u16 = 1;
+pub const NFTA_LOG_PREFIX: u16 = 2;
+pub const NFTA_LOG_SNAPLEN: u16 = 3;
+pub const NFTA_LIMIT_RATE: u16 = 1;
+pub const NFTA_LIMIT_UNIT: u16 = 2;
+pub const NFTA_LIMIT_BURST: u16 = 3;
+pub const NFTA_LIMIT_TYPE: u16 = 4;
+
 pub mod ex {
     use super::*;
 
@@ -585,6 +594,23 @@ pub mod ex {
     }
     pub fn verdict(code: u32) -> Attrs {
         expr_verdict(code)
+    }
+    /// `log group G prefix P` (NFLOG to userspace).
+    pub fn log(group: u16, prefix: &str) -> Attrs {
+        let d = Attrs::new()
+            .be16(NFTA_LOG_GROUP, group)
+            .str(NFTA_LOG_PREFIX, prefix)
+            .be32(NFTA_LOG_SNAPLEN, 64);
+        expr("log", Some(d))
+    }
+    /// `limit rate N/second burst 5 packets`.
+    pub fn limit(per_sec: u32) -> Attrs {
+        let d = Attrs::new()
+            .be64(NFTA_LIMIT_RATE, per_sec as u64)
+            .be64(NFTA_LIMIT_UNIT, 1)
+            .be32(NFTA_LIMIT_BURST, 5)
+            .be32(NFTA_LIMIT_TYPE, 0);
+        expr("limit", Some(d))
     }
     pub fn jump(chain: &str) -> Attrs {
         let v = Attrs::new()
@@ -861,6 +887,87 @@ pub fn send(fd: &OwnedFd, msgs: &[Msg]) -> Result<(Vec<Resp>, Option<String>)> {
         }
     }
     Ok((responses, error_msg))
+}
+
+/// Send one non-batch message (e.g. a dump or a ctnetlink/NFLOG request)
+/// and block until the kernel finishes: NLMSG_DONE for dumps, the ACK
+/// otherwise. `ty` is the full message type `(subsys << 8) | msg`.
+pub fn request(
+    fd: &OwnedFd,
+    ty: u16,
+    flags: u16,
+    family: u8,
+    res_id: u16,
+    attrs: &[u8],
+) -> Result<Vec<Resp>> {
+    let mut buf = Vec::new();
+    push_msg(
+        &mut buf,
+        ty,
+        flags | NLM_F_REQUEST | NLM_F_ACK,
+        1,
+        family,
+        res_id,
+        attrs,
+    );
+    let n = unsafe {
+        libc::send(
+            fd.as_raw_fd(),
+            buf.as_ptr() as *const _,
+            buf.len(),
+            libc::MSG_NOSIGNAL,
+        )
+    };
+    if n < 0 {
+        return Err(anyhow::Error::from(io::Error::last_os_error()).context("send netlink"));
+    }
+    let dump = flags & NLM_F_DUMP == NLM_F_DUMP;
+    let mut out = Vec::new();
+    let mut rbuf = vec![0u8; 1 << 17];
+    loop {
+        let n = unsafe { libc::recv(fd.as_raw_fd(), rbuf.as_mut_ptr() as *mut _, rbuf.len(), 0) };
+        if n < 0 {
+            let e = io::Error::last_os_error();
+            if e.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(anyhow::Error::from(e).context("recv netlink"));
+        }
+        for r in decode_msgs(&rbuf[..n as usize]) {
+            match r.ty {
+                NLMSG_DONE => return Ok(out),
+                NLMSG_ERROR if r.data.len() >= 4 => {
+                    let err = i32::from_ne_bytes([r.data[0], r.data[1], r.data[2], r.data[3]]);
+                    if err < 0 {
+                        return Err(io::Error::from_raw_os_error(-err).into());
+                    }
+                    if !dump {
+                        return Ok(out);
+                    }
+                }
+                _ => out.push(r),
+            }
+        }
+    }
+}
+
+/// Raw netlink socket with a receive timeout so a lost reply cannot hang the caller.
+pub fn open_with_timeout(secs: i64) -> Result<OwnedFd> {
+    let fd = open()?;
+    let tv = libc::timeval {
+        tv_sec: secs,
+        tv_usec: 0,
+    };
+    unsafe {
+        libc::setsockopt(
+            fd.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_RCVTIMEO,
+            &tv as *const _ as *const libc::c_void,
+            std::mem::size_of::<libc::timeval>() as u32,
+        );
+    }
+    Ok(fd)
 }
 
 #[cfg(test)]

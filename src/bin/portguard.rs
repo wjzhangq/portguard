@@ -14,7 +14,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Run the daemon (not implemented yet, only validates config)
+    /// Run the daemon
     Run {
         #[arg(long, default_value = CONFIG_PATH)]
         config: PathBuf,
@@ -65,11 +65,7 @@ fn main() -> Result<()> {
 }
 
 fn run(config: &Path) -> Result<()> {
-    let loaded = config::load(config)?;
-    for w in &loaded.warnings {
-        eprintln!("warning: {w}");
-    }
-    bail!("config is valid, but the daemon is not implemented yet")
+    portguard::daemon::run(config)
 }
 
 fn install_service(
