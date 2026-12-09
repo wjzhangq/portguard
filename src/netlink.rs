@@ -269,13 +269,19 @@ fn next_set_id() -> u32 {
 /// Create a set. `key_type` is an nft datatype id (NFT_TYPE_IPV4_ADDR,
 /// NFT_TYPE_ETHER_ADDR), `key_len` the key size in bytes.
 pub fn new_set(table: &str, name: &str, key_type: u32, key_len: u32, flags: u32) -> Msg {
+    new_set_with_id(table, name, key_type, key_len, flags, next_set_id())
+}
+
+/// Like `new_set`, with a caller-chosen batch id so `ex::lookup` in the
+/// same batch can reference the set.
+pub fn new_set_with_id(table: &str, name: &str, key_type: u32, key_len: u32, flags: u32, id: u32) -> Msg {
     let attrs = Attrs::new()
         .str(NFTA_SET_TABLE, table)
         .str(NFTA_SET_NAME, name)
         .be32(NFTA_SET_FLAGS, flags)
         .be32(NFTA_SET_KEY_TYPE, key_type)
         .be32(NFTA_SET_KEY_LEN, key_len)
-        .be32(NFTA_SET_ID, next_set_id());
+        .be32(NFTA_SET_ID, id);
     Msg {
         ty: NFT_MSG_NEWSET,
         flags: NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE,
@@ -412,6 +418,97 @@ fn new_rule_verdict(table: &str, chain: &str, verdict: u32) -> Msg {
     rule_msg(table, chain, exprs, format!("rule {}/{} verdict {}", table, chain, verdict))
 }
 
+// Constants for the generic expression builders below.
+pub const NFT_PAYLOAD_LL_HEADER: u32 = 0;
+pub const NFT_PAYLOAD_NETWORK_HEADER: u32 = 1;
+pub const NFT_CMP_NEQ: u32 = 1;
+pub const NFTA_CT_DREG: u16 = 1;
+pub const NFTA_CT_KEY: u16 = 2;
+pub const NFT_CT_STATE: u32 = 0;
+pub const NFTA_BITWISE_SREG: u16 = 1;
+pub const NFTA_BITWISE_DREG: u16 = 2;
+pub const NFTA_BITWISE_LEN: u16 = 3;
+pub const NFTA_BITWISE_MASK: u16 = 4;
+pub const NFTA_BITWISE_XOR: u16 = 5;
+pub const NFTA_LOOKUP_SET: u16 = 1;
+pub const NFTA_LOOKUP_SREG: u16 = 2;
+pub const NFTA_LOOKUP_SET_ID: u16 = 4;
+pub const NFT_META_IIF: u32 = 4;
+pub const NFTA_VERDICT_CHAIN: u16 = 2;
+pub const NFT_JUMP: u32 = -3i32 as u32;
+// ct state bits: NF_CT_STATE_BIT(ctinfo) = 1 << (ctinfo + 1)
+pub const CT_STATE_ESTABLISHED: u32 = 1 << 1;
+pub const CT_STATE_RELATED: u32 = 1 << 2;
+pub const CT_STATE_NEW: u32 = 1 << 3;
+
+/// Generic expression builders. Each returns one NFTA_LIST_ELEM, so a rule
+/// body is built by `append`-ing them in order.
+pub mod ex {
+    use super::*;
+
+    pub fn meta(key: u32) -> Attrs {
+        expr("meta", Some(Attrs::new().be32(NFTA_META_KEY, key).be32(NFTA_META_DREG, NFT_REG_1)))
+    }
+    pub fn payload(base: u32, offset: u32, len: u32) -> Attrs {
+        let d = Attrs::new()
+            .be32(NFTA_PAYLOAD_DREG, NFT_REG_1)
+            .be32(NFTA_PAYLOAD_BASE, base)
+            .be32(NFTA_PAYLOAD_OFFSET, offset)
+            .be32(NFTA_PAYLOAD_LEN, len);
+        expr("payload", Some(d))
+    }
+    pub fn cmp(op: u32, value: &[u8]) -> Attrs {
+        let d = Attrs::new()
+            .be32(NFTA_CMP_SREG, NFT_REG_1)
+            .be32(NFTA_CMP_OP, op)
+            .nest(NFTA_CMP_DATA, Attrs::new().bytes(NFTA_DATA_VALUE, value));
+        expr("cmp", Some(d))
+    }
+    pub fn ct_state() -> Attrs {
+        expr("ct", Some(Attrs::new().be32(NFTA_CT_KEY, NFT_CT_STATE).be32(NFTA_CT_DREG, NFT_REG_1)))
+    }
+    /// reg1 = (reg1 & mask) ^ 0 on a 4-byte value (`ct state` bit tests).
+    pub fn bitwise_mask32(mask: u32) -> Attrs {
+        let d = Attrs::new()
+            .be32(NFTA_BITWISE_SREG, NFT_REG_1)
+            .be32(NFTA_BITWISE_DREG, NFT_REG_1)
+            .be32(NFTA_BITWISE_LEN, 4)
+            .nest(NFTA_BITWISE_MASK, Attrs::new().bytes(NFTA_DATA_VALUE, &mask.to_ne_bytes()))
+            .nest(NFTA_BITWISE_XOR, Attrs::new().bytes(NFTA_DATA_VALUE, &0u32.to_ne_bytes()));
+        expr("bitwise", Some(d))
+    }
+    /// `ct state & bits != 0`.
+    pub fn ct_state_any(bits: u32) -> Attrs {
+        ct_state().append(bitwise_mask32(bits)).append(cmp(NFT_CMP_NEQ, &0u32.to_ne_bytes()))
+    }
+    /// Match reg1 against a set created in the same batch (name + batch id).
+    pub fn lookup(set: &str, set_id: u32) -> Attrs {
+        let d = Attrs::new()
+            .str(NFTA_LOOKUP_SET, set)
+            .be32(NFTA_LOOKUP_SREG, NFT_REG_1)
+            .be32(NFTA_LOOKUP_SET_ID, set_id);
+        expr("lookup", Some(d))
+    }
+    pub fn counter() -> Attrs {
+        expr_counter()
+    }
+    pub fn verdict(code: u32) -> Attrs {
+        expr_verdict(code)
+    }
+    pub fn jump(chain: &str) -> Attrs {
+        let v = Attrs::new().be32(NFTA_VERDICT_CODE, NFT_JUMP).str(NFTA_VERDICT_CHAIN, chain);
+        let d = Attrs::new()
+            .be32(NFTA_IMMEDIATE_DREG, NFT_REG_VERDICT)
+            .nest(NFTA_IMMEDIATE_DATA, Attrs::new().nest(NFTA_DATA_VERDICT, v));
+        expr("immediate", Some(d))
+    }
+}
+
+/// Append a rule built from `ex::*` expressions.
+pub fn new_rule(table: &str, chain: &str, exprs: Attrs, what: String) -> Msg {
+    rule_msg(table, chain, exprs, what)
+}
+
 /// Parse verdict from expression data.
 pub fn parse_verdict(data: &[u8]) -> Option<u32> {
     let attrs = parse_attrs(data);
@@ -426,6 +523,28 @@ pub fn elem_key_ip(ip: u32) -> Attrs {
 /// Build element key attributes for MAC.
 pub fn elem_key_mac(mac: &[u8; 6]) -> Attrs {
     Attrs::new().nest(NFTA_SET_ELEM_KEY, Attrs::new().bytes(NFTA_DATA_VALUE, mac))
+}
+
+/// Element flags (e.g. NFT_SET_ELEM_INTERVAL_END).
+pub fn elem_flags(flags: u32) -> Attrs {
+    Attrs::new().be32(NFTA_SET_ELEM_FLAGS, flags)
+}
+
+/// Element timeout in milliseconds (set needs NFT_SET_TIMEOUT).
+pub fn elem_timeout_ms(ms: u64) -> Attrs {
+    Attrs::new().be64(NFTA_SET_ELEM_TIMEOUT, ms)
+}
+
+/// Open a NETLINK_NETFILTER socket.
+pub fn open() -> Result<OwnedFd> {
+    use std::os::fd::FromRawFd;
+    let fd = unsafe {
+        libc::socket(libc::AF_NETLINK, libc::SOCK_RAW | libc::SOCK_CLOEXEC, libc::NETLINK_NETFILTER)
+    };
+    if fd < 0 {
+        return Err(anyhow::Error::from(io::Error::last_os_error()).context("打开 netlink socket"));
+    }
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
 }
 
 /// Build element expiration (in seconds from now).
