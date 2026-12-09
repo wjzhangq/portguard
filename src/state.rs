@@ -20,6 +20,9 @@ pub struct State<B: Backend> {
     pub listening: Vec<u16>,
     /// Runtime sampling overrides per port (`pgctl sample ...`), not saved.
     pub sampling: BTreeMap<u16, SampleCtl>,
+    /// NFLOG group the daemon is bound to; `None` when sampling is
+    /// unavailable, in which case no log rules are installed.
+    pub nflog_group: Option<u16>,
     /// The file still holds blacklist entries that were dropped as expired
     /// at load time; the next save removes them.
     pub expired_on_disk: bool,
@@ -45,14 +48,20 @@ impl Default for SampleCtl {
     }
 }
 
-/// Plan for `cfg` with the sampling overrides applied.
+/// Plan for `cfg` with the NFLOG group and sampling overrides applied.
 pub fn build_plan(
     cfg: &Config,
     listening: &[u16],
+    nflog_group: Option<u16>,
     sampling: &BTreeMap<u16, SampleCtl>,
     now: chrono::DateTime<Utc>,
 ) -> Result<Plan> {
     let mut plan = Plan::build(cfg, listening, now)?;
+    let Some(group) = nflog_group else {
+        plan.ports.values_mut().for_each(|pp| pp.sample = None);
+        return Ok(plan);
+    };
+    plan.nflog_group = group;
     for (port, pp) in plan.ports.iter_mut() {
         if let (Some(rate), Some(ctl)) = (pp.sample, sampling.get(port)) {
             pp.sample = ctl.enabled.then(|| ctl.rate.unwrap_or(rate));
@@ -63,13 +72,15 @@ pub fn build_plan(
 
 impl<B: Backend> State<B> {
     /// Load the config and install it. Returns the state and load warnings.
+    /// `nflog_group` is the bound sampling group, `None` disables sampling.
     pub fn start(
         path: PathBuf,
         mut backend: B,
         listening: Vec<u16>,
+        nflog_group: Option<u16>,
     ) -> Result<(Self, Vec<String>)> {
         let loaded = config::load(&path)?;
-        let plan = Plan::build(&loaded.config, &listening, Utc::now())?;
+        let plan = build_plan(&loaded.config, &listening, nflog_group, &BTreeMap::new(), Utc::now())?;
         backend
             .apply(&plan, Utc::now())
             .context("apply initial rules")?;
@@ -80,6 +91,7 @@ impl<B: Backend> State<B> {
             backend,
             listening,
             sampling: BTreeMap::new(),
+            nflog_group,
             expired_on_disk: has_expired(&loaded.warnings),
         };
         Ok((s, loaded.warnings))
@@ -94,7 +106,7 @@ impl<B: Backend> State<B> {
         let now = Utc::now();
         // Round-trip through YAML so commits get exactly the load-time checks.
         let (new, warnings) = config::parse(&config::to_yaml(&draft)?, now)?;
-        let plan = build_plan(&new, &self.listening, &self.sampling, now)?;
+        let plan = build_plan(&new, &self.listening, self.nflog_group, &self.sampling, now)?;
         let old = self.backend.current().cloned();
         self.backend.apply(&plan, now)?;
         match config::save(&self.path, &new, Some(&self.sha256)) {
@@ -121,7 +133,7 @@ impl<B: Backend> State<B> {
     pub fn reload(&mut self) -> Result<Vec<String>> {
         let loaded = config::load(&self.path)?;
         let now = Utc::now();
-        let plan = build_plan(&loaded.config, &self.listening, &self.sampling, now)?;
+        let plan = build_plan(&loaded.config, &self.listening, self.nflog_group, &self.sampling, now)?;
         self.backend.apply(&plan, now)?;
         self.config = loaded.config;
         self.sha256 = loaded.sha256;
@@ -137,7 +149,7 @@ impl<B: Backend> State<B> {
             return Ok(());
         }
         let now = Utc::now();
-        let plan = build_plan(&self.config, &ports, &self.sampling, now)?;
+        let plan = build_plan(&self.config, &ports, self.nflog_group, &self.sampling, now)?;
         self.backend.apply(&plan, now)?;
         self.listening = ports;
         Ok(())
@@ -148,7 +160,7 @@ impl<B: Backend> State<B> {
         let mut sampling = self.sampling.clone();
         sampling.insert(port, ctl);
         let now = Utc::now();
-        let plan = build_plan(&self.config, &self.listening, &sampling, now)?;
+        let plan = build_plan(&self.config, &self.listening, self.nflog_group, &sampling, now)?;
         self.backend.apply(&plan, now)?;
         self.sampling = sampling;
         Ok(())

@@ -12,8 +12,6 @@ use crate::plan::{Entry, Plan, PortPlan};
 use crate::types::Mode;
 
 pub const TABLE: &str = "portguard";
-/// NFLOG group used for monitor-mode samples.
-pub const NFLOG_GROUP: u16 = 100;
 /// Log prefix `pg:<port>:a` (accepted) or `pg:<port>:b` (blacklisted).
 pub const LOG_PREFIX: &str = "pg:";
 const NFT_META_IIFTYPE: u32 = 8;
@@ -83,6 +81,7 @@ fn rule(chain: &str, exprs: Attrs, what: &str) -> Msg {
 
 /// Rules of a per-port chain. Set ids refer to NEWSET messages in the same batch.
 fn port_rules(
+    group: u16,
     chain: &str,
     pp: &PortPlan,
     (ip, mac): &(String, String),
@@ -101,7 +100,7 @@ fn port_rules(
         } else {
             Attrs::new()
         };
-        Some(l.append(ex::log(NFLOG_GROUP, &format!("{LOG_PREFIX}{port}:{kind}"))))
+        Some(l.append(ex::log(group, &format!("{LOG_PREFIX}{port}:{kind}"))))
     };
     let port: u16 = chain[1..].parse().unwrap_or(0);
     let mut v = Vec::new();
@@ -221,7 +220,7 @@ pub fn full_batch(plan: &Plan, now: DateTime<Utc>) -> Vec<Msg> {
         ));
         let chain = format!("p{port}");
         msgs.push(regular_chain(&chain));
-        msgs.extend(port_rules(&chain, pp, &set_names(port, pp), id));
+        msgs.extend(port_rules(plan.nflog_group, &chain, pp, &set_names(port, pp), id));
     }
     let lo = ex::meta(nl::NFT_META_IIF)
         .append(ex::cmp(nl::NFT_CMP_EQ, &lo_index().to_ne_bytes()))
@@ -432,6 +431,26 @@ mod tests {
         assert!(mon.contains(&"rule p80: ip saddr log".to_string()));
         // allow ports (here protected 22) are not sampled.
         assert!(!mon.iter().any(|x| x.starts_with("rule p22:") && x.ends_with("log")));
+    }
+
+    #[test]
+    fn log_rule_uses_plan_group() {
+        let mut p = plan("ports: {80: {mode: monitor}}");
+        p.nflog_group = 105;
+        let m = full_batch(&p, now());
+        let log = m.iter().find(|m| m.what == "rule p80: log").unwrap();
+        let a = nl::parse_attrs(&log.attrs.0);
+        let exprs = nl::parse_attrs(nl::attr(&a, nl::NFTA_RULE_EXPRESSIONS).unwrap());
+        let group = exprs.iter().find_map(|(_, e)| {
+            let e = nl::parse_attrs(e);
+            (nl::attr_str(&e, nl::NFTA_EXPR_NAME).as_deref() == Some("log")).then(|| {
+                let d = nl::parse_attrs(nl::attr(&e, nl::NFTA_EXPR_DATA).unwrap());
+                u16::from_be_bytes(nl::attr(&d, nl::NFTA_LOG_GROUP).unwrap().try_into().unwrap())
+            })
+        });
+        assert_eq!(group, Some(105));
+        // A group change alters the rules, so it is a full replace.
+        assert!(!p.same_shape(&plan("ports: {80: {mode: monitor}}")));
     }
 
     #[test]

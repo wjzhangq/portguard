@@ -13,7 +13,7 @@ fn setup() -> (tempfile::TempDir, State<MemoryBackend>) {
     let dir = tempfile::tempdir().unwrap();
     let path: PathBuf = dir.path().join("config.yaml");
     fs::write(&path, CFG).unwrap();
-    let (s, _) = State::start(path, MemoryBackend::default(), vec![]).unwrap();
+    let (s, _) = State::start(path, MemoryBackend::default(), vec![], Some(100)).unwrap();
     (dir, s)
 }
 

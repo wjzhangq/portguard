@@ -58,7 +58,7 @@ pgctl ──Unix socket──▶ portguard 守护进程（src/daemon.rs、src/op
 | `auth.rs` | `SO_PEERCRED` 取 uid，按 NSS 查询用户组，判定只读/管理权限 |
 | `procfs.rs` | 从 `/proc` 读取监听端口、默认网关、ARP 表、全局 IPv6 地址 |
 | `conntrack.rs` | ctnetlink：列出和删除 IPv4 连接跟踪记录 |
-| `nflog.rs` / `samples.rs` | NFLOG group 100 接收采样报文；内存中按端口、IP/MAC 聚合，LRU 淘汰 |
+| `nflog.rs` / `samples.rs` | 绑定 NFLOG group（自动选择）接收采样报文；内存中按端口、IP/MAC 聚合，LRU 淘汰 |
 
 ### 内核规则结构
 
@@ -76,7 +76,7 @@ table ip portguard
                   ether saddr @p<端口>_block_mac drop
                   accept
     monitor 端口在每条判定规则前另加一条只记录的规则：
-                  [limit rate N/second] log prefix "pg:<端口>:a|b" group 100
+                  [limit rate N/second] log prefix "pg:<端口>:a|b" group <G>
 ```
 
 - 记录规则不带判定，限速未命中时报文继续走后面的判定规则，采样不影响放行/拒绝。
@@ -259,7 +259,7 @@ pgctl sample rate PORT RATE     # 0 表示不限速
 - **监听端口**：每 2 秒读取 `/proc/net/{tcp,tcp6,udp,udp6}`。只绑定在回环地址上的 socket 不计入；位于 `ip_local_port_range` 内的未连接 UDP socket 视为客户端 socket（如 DNS 查询）不计入，避免受管端口频繁变化。
 - **黑名单过期**：内核按 timeout 删除元素；守护进程发现配置中有已过期条目时写回配置文件将其删除。文件被手工修改且未 reload 时跳过写回，reload 后再处理。
 - **断开已建立连接**：通过 ctnetlink 删除 conntrack 记录。MAC 规则按 `/proc/net/arp` 把 MAC 换算成 IP 后匹配。源地址为回环地址或等于目的地址的本机连接不处理。受保护端口的检查只在向受保护端口添加黑名单时进行。
-- **采样**：NFLOG group 固定为 100。group 已被其他程序占用时守护进程照常运行，只记录警告并关闭采样。`pgctl sample enable/disable/rate` 的设置只在内存中，reload 后保留，守护进程重启后恢复为配置文件中的 `sample.rate`。
+- **采样**：启动时从 NFLOG group 100 开始依次尝试到 199，使用第一个未被占用的 group，日志和 `pgctl config get PORT` 会显示实际使用的号码。其他程序的 log 规则如果也发到这个 group，报文前缀不是 `pg:`，会被忽略。全部被占用或 nfnetlink_log 不可用时，守护进程照常运行，不下发采样规则，`config get` 显示 unavailable 及原因，`pgctl sample` 命令返回错误。`pgctl sample enable/disable/rate` 的设置只在内存中，reload 后保留，守护进程重启后恢复为配置文件中的 `sample.rate`。
 - **权限**：每次请求按调用方 uid 重新查询用户组。单个请求不超过 16 KiB、5 秒内必须发送完毕；每个 uid 最多 4 个并发连接，总计 64 个。
 - **审计**：修改类命令和被拒绝的请求以 `audit` target 写入日志，包含 uid、用户名、命令以及端口修改前后的规则。
 - **信号**：SIGHUP 重新加载配置；SIGTERM/SIGINT 删除 `ip portguard` 表后退出。守护进程崩溃（包括 SIGKILL）时规则保留，下次启动时整表替换。

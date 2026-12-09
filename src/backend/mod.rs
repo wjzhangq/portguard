@@ -11,7 +11,7 @@ mod nft;
 
 pub use memory::MemoryBackend;
 pub use nft::{
-    diff_batch, full_batch, read_counters, ChainCounters, NftBackend, LOG_PREFIX, NFLOG_GROUP,
+    diff_batch, full_batch, read_counters, ChainCounters, NftBackend, LOG_PREFIX,
     TABLE,
 };
 

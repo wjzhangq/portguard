@@ -211,11 +211,17 @@ pub struct PortInfo {
     pub blacklist: Vec<RuleRow>,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SampleState {
     pub enabled: bool,
     /// Per second, 0 means unlimited.
     pub rate: u32,
+    /// NFLOG group in use; `None` when sampling is unavailable.
+    #[serde(default)]
+    pub nflog_group: Option<u16>,
+    /// Reason sampling is unavailable.
+    #[serde(default)]
+    pub unavailable: Option<String>,
 }
 
 impl Response {

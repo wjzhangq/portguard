@@ -396,10 +396,14 @@ fn print(data: Data) {
                 } else {
                     format!("{}/s", s.rate)
                 };
-                println!(
-                    "sampling:  {}, rate {rate}",
-                    if s.enabled { "enabled" } else { "disabled" }
-                );
+                match (&s.unavailable, s.nflog_group) {
+                    (Some(why), _) => println!("sampling:  unavailable ({why})"),
+                    (None, group) => println!(
+                        "sampling:  {}, rate {rate}, NFLOG group {}",
+                        if s.enabled { "enabled" } else { "disabled" },
+                        group.map_or("-".into(), |g| g.to_string())
+                    ),
+                }
             }
             let (kind, rules) = if p.mode == Mode::Deny {
                 (ListKind::Whitelist, p.whitelist)

@@ -70,7 +70,7 @@ fn setup(sys: FakeSys) -> (tempfile::TempDir, Core<MemoryBackend, FakeSys>) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("config.yaml");
     std::fs::write(&path, CFG).unwrap();
-    let (state, _) = State::start(path, MemoryBackend::default(), vec![80]).unwrap();
+    let (state, _) = State::start(path, MemoryBackend::default(), vec![80], Some(100)).unwrap();
     let samples = Arc::new(Mutex::new(Samples::new(100, Duration::from_secs(3600))));
     let mut core = Core::new(state, sys, samples);
     core.tick(); // picks up gateway MACs
@@ -294,4 +294,26 @@ fn list_and_config_get() {
     };
     assert_eq!((info.mode, info.whitelist.len()), (Mode::Deny, 1));
     assert!(Request::Reload.is_admin() && !Request::List.is_admin());
+}
+
+#[test]
+fn sampling_unavailable() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.yaml");
+    std::fs::write(&path, CFG).unwrap();
+    // No NFLOG group: monitor ports get no log rules.
+    let (state, _) = State::start(path, MemoryBackend::default(), vec![80], None).unwrap();
+    assert_eq!(state.backend.current().unwrap().ports[&80].sample, None);
+    let samples = Arc::new(Mutex::new(Samples::new(100, Duration::from_secs(3600))));
+    let mut c = Core::new(state, FakeSys::default(), samples);
+    c.sampling_error = Some("NFLOG groups 100-199 are all in use".into());
+    let r = c.handle(&admin(), Request::SampleEnable { port: 80 });
+    assert!(r.error.unwrap().contains("unavailable"));
+    let r = c.handle(&admin(), Request::ConfigGet { port: 80 });
+    let Some(Data::Port(info)) = r.data else { panic!() };
+    let s = info.sampling.unwrap();
+    assert!(s.unavailable.is_some() && s.nflog_group.is_none());
+    // Reload keeps sampling off.
+    assert!(c.handle(&admin(), Request::Reload).ok);
+    assert_eq!(c.state.backend.current().unwrap().ports[&80].sample, None);
 }

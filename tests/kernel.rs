@@ -61,3 +61,20 @@ fn kernel_apply_diff_and_failure() {
     b.destroy().unwrap();
     assert!(nft_list().is_empty());
 }
+
+#[test]
+fn kernel_nflog_picks_free_group() {
+    if std::env::var("PORTGUARD_NETNS_TEST").as_deref() != Ok("1") {
+        eprintln!("skipped: set PORTGUARD_NETNS_TEST=1 and run under unshare -n");
+        return;
+    }
+    use portguard::nflog::Listener;
+    // Another socket owns group 100; the next free one is used.
+    let _other = Listener::bind(100).unwrap();
+    let (_l, g) = Listener::bind_any(100, 3).unwrap();
+    assert_eq!(g, 101);
+    let (_l2, g2) = Listener::bind_any(100, 3).unwrap();
+    assert_eq!(g2, 102);
+    let e = Listener::bind_any(100, 3).err().unwrap().to_string();
+    assert!(e.contains("all in use"), "{e}");
+}

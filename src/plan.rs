@@ -32,9 +32,14 @@ impl PortPlan {
     }
 }
 
+/// First NFLOG group tried for samples; see `nflog::Listener::bind_any`.
+pub const DEFAULT_NFLOG_GROUP: u16 = 100;
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Plan {
     pub ports: BTreeMap<u16, PortPlan>,
+    /// NFLOG group the sampling log rules send to.
+    pub nflog_group: u16,
 }
 
 impl Plan {
@@ -84,13 +89,17 @@ impl Plan {
             }
             ports.insert(port, pp);
         }
-        Ok(Plan { ports })
+        Ok(Plan {
+            ports,
+            nflog_group: DEFAULT_NFLOG_GROUP,
+        })
     }
 
     /// Same ports with the same mode / mac_only: chains are identical and
     /// only set elements differ.
     pub fn same_shape(&self, other: &Plan) -> bool {
-        self.ports.len() == other.ports.len()
+        self.nflog_group == other.nflog_group
+            && self.ports.len() == other.ports.len()
             && self
                 .ports
                 .iter()

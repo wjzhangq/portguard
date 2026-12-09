@@ -66,6 +66,8 @@ pub struct Core<B: Backend, S: Sys> {
     pub sys: S,
     pub samples: Arc<Mutex<Samples>>,
     pub open: BTreeMap<u16, Protos>,
+    /// Why sampling is unavailable (NFLOG bind failed), shown by `config get`.
+    pub sampling_error: Option<String>,
     /// Counter totals carried over full table replaces (which zero counters).
     stats_base: BTreeMap<u16, Stat>,
     /// File hash at which removing expired entries failed; retried after it changes.
@@ -207,6 +209,7 @@ impl<B: Backend, S: Sys> Core<B, S> {
             open,
             stats_base: BTreeMap::new(),
             expiry_blocked: None,
+            sampling_error: None,
         }
     }
 
@@ -466,6 +469,9 @@ impl<B: Backend, S: Sys> Core<B, S> {
                 let mode = cfg.port_mode(port);
                 if mode != Mode::Monitor {
                     bail!("sampling only applies to monitor mode, port {port} is {mode}");
+                }
+                if let Some(why) = &self.sampling_error {
+                    bail!("sampling is unavailable: {why}");
                 }
                 if !self
                     .state
@@ -767,6 +773,8 @@ impl<B: Backend, S: Sys> Core<B, S> {
             SampleState {
                 enabled: ctl.enabled,
                 rate: ctl.rate.unwrap_or(cfg.sample.rate),
+                nflog_group: self.state.nflog_group,
+                unavailable: self.sampling_error.clone(),
             }
         });
         Ok(PortInfo {

@@ -37,8 +37,33 @@ pub struct Listener {
     fd: OwnedFd,
 }
 
+/// The bind failed because another socket owns the group.
+fn group_taken(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| {
+        let code = c.downcast_ref::<std::io::Error>().and_then(|e| e.raw_os_error());
+        matches!(code, Some(libc::EPERM) | Some(libc::EBUSY))
+    })
+}
+
 impl Listener {
-    /// Bind to `group`. Fails if another process already owns the group.
+    /// Bind to the first free group in `first..first + count`. Returns the
+    /// listener and its group. Stops at the first error other than
+    /// "group in use" (e.g. nfnetlink_log unavailable).
+    pub fn bind_any(first: u16, count: u16) -> Result<(Self, u16)> {
+        let last = first.saturating_add(count.saturating_sub(1));
+        for group in first..=last {
+            match Self::bind(group) {
+                Ok(l) => return Ok((l, group)),
+                Err(e) if group_taken(&e) => {
+                    tracing::debug!("NFLOG group {group} in use, trying the next one");
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        anyhow::bail!("NFLOG groups {first}-{last} are all in use")
+    }
+
+    /// Bind to `group`. Fails if another socket already owns the group.
     pub fn bind(group: u16) -> Result<Self> {
         let fd = nl::open().context("open NFLOG socket")?;
         let cfg = |family: u8, res: u16, a: Attrs| {

@@ -15,9 +15,10 @@ use tokio::signal::unix::{signal, SignalKind};
 use tokio::sync::Semaphore;
 
 use crate::auth;
-use crate::backend::{Backend, NftBackend, NFLOG_GROUP};
+use crate::backend::{Backend, NftBackend};
 use crate::config;
 use crate::nflog;
+use crate::plan::DEFAULT_NFLOG_GROUP;
 use crate::ops::{Caller, Core, RealSys};
 use crate::procfs;
 use crate::proto::{Level, Request, Response, MAX_REQUEST};
@@ -26,6 +27,8 @@ use crate::state::State;
 
 const PID_FILE: &str = "/run/portguard/portguard.pid";
 const MAX_CONNS: usize = 64;
+/// NFLOG groups tried for sampling: 100..=199.
+const NFLOG_GROUPS: u16 = 100;
 const MAX_CONNS_PER_UID: usize = 4;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -60,9 +63,21 @@ async fn serve(path: PathBuf) -> Result<()> {
     for a in procfs::global_ipv6() {
         tracing::warn!("global IPv6 address {a}: IPv6 traffic is not filtered by portguard");
     }
+    // Bind NFLOG first: the initial rules need the group number.
+    let (nflog, sampling_error) = match nflog::Listener::bind_any(DEFAULT_NFLOG_GROUP, NFLOG_GROUPS) {
+        Ok((l, group)) => {
+            tracing::info!("sampling via NFLOG group {group}");
+            (Some((l, group)), None)
+        }
+        Err(e) => {
+            tracing::warn!("sampling unavailable, monitor ports are not sampled: {e:#}");
+            (None, Some(format!("{e:#}")))
+        }
+    };
     let backend = NftBackend::new()?;
     let listening: Vec<u16> = procfs::listening().keys().copied().collect();
-    let (state, warnings) = State::start(path, backend, listening)?;
+    let group = nflog.as_ref().map(|(_, g)| *g);
+    let (state, warnings) = State::start(path, backend, listening, group)?;
     for w in &warnings {
         tracing::warn!("{w}");
     }
@@ -72,9 +87,13 @@ async fn serve(path: PathBuf) -> Result<()> {
         sc.max_age.into(),
     )));
     let socket = PathBuf::from(&state.config.socket);
-    let core: Shared = Arc::new(Mutex::new(Core::new(state, RealSys, samples.clone())));
+    let mut c = Core::new(state, RealSys, samples.clone());
+    c.sampling_error = sampling_error;
+    let core: Shared = Arc::new(Mutex::new(c));
     core.lock().unwrap().tick();
-    start_nflog(samples);
+    if let Some((l, _)) = nflog {
+        start_nflog(l, samples);
+    }
 
     let result = async {
         let listener = bind_socket(&socket)?;
@@ -105,14 +124,7 @@ async fn serve(path: PathBuf) -> Result<()> {
     result
 }
 
-fn start_nflog(samples: Arc<Mutex<Samples>>) {
-    let listener = match nflog::Listener::bind(NFLOG_GROUP) {
-        Ok(l) => l,
-        Err(e) => {
-            tracing::warn!("sampling disabled: {e:#}");
-            return;
-        }
-    };
+fn start_nflog(listener: nflog::Listener, samples: Arc<Mutex<Samples>>) {
     std::thread::Builder::new()
         .name("nflog".into())
         .spawn(move || loop {
