@@ -437,7 +437,15 @@ fn print(data: Data) {
                 })
                 .collect();
             table(
-                &["PORT", "PROTO", "PID", "PPID", "CONTAINER", "NAME", "CMDLINE"],
+                &[
+                    "PORT",
+                    "PROTO",
+                    "PID",
+                    "PPID",
+                    "CONTAINER",
+                    "NAME",
+                    "CMDLINE",
+                ],
                 rows,
             );
         }

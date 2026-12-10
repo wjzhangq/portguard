@@ -83,7 +83,13 @@ impl<B: Backend> State<B> {
         nflog_group: Option<u16>,
     ) -> Result<(Self, Vec<String>)> {
         let loaded = config::load(&path)?;
-        let plan = build_plan(&loaded.config, &listening, nflog_group, &BTreeMap::new(), Utc::now())?;
+        let plan = build_plan(
+            &loaded.config,
+            &listening,
+            nflog_group,
+            &BTreeMap::new(),
+            Utc::now(),
+        )?;
         backend
             .apply(&plan, Utc::now())
             .context("apply initial rules")?;
@@ -148,7 +154,13 @@ impl<B: Backend> State<B> {
     pub fn reload(&mut self) -> Result<Vec<String>> {
         let loaded = config::load(&self.path)?;
         let now = Utc::now();
-        let plan = build_plan(&loaded.config, &self.listening, self.nflog_group, &self.sampling, now)?;
+        let plan = build_plan(
+            &loaded.config,
+            &self.listening,
+            self.nflog_group,
+            &self.sampling,
+            now,
+        )?;
         self.apply_plan(&plan, now)?;
         self.config = loaded.config;
         self.sha256 = loaded.sha256;
@@ -175,7 +187,13 @@ impl<B: Backend> State<B> {
         let mut sampling = self.sampling.clone();
         sampling.insert(port, ctl);
         let now = Utc::now();
-        let plan = build_plan(&self.config, &self.listening, self.nflog_group, &sampling, now)?;
+        let plan = build_plan(
+            &self.config,
+            &self.listening,
+            self.nflog_group,
+            &sampling,
+            now,
+        )?;
         self.apply_plan(&plan, now)?;
         self.sampling = sampling;
         Ok(())

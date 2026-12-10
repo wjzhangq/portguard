@@ -220,7 +220,13 @@ pub fn full_batch(plan: &Plan, now: DateTime<Utc>) -> Vec<Msg> {
         ));
         let chain = format!("p{port}");
         msgs.push(regular_chain(&chain));
-        msgs.extend(port_rules(plan.nflog_group, &chain, pp, &set_names(port, pp), id));
+        msgs.extend(port_rules(
+            plan.nflog_group,
+            &chain,
+            pp,
+            &set_names(port, pp),
+            id,
+        ));
     }
     let lo = ex::meta(nl::NFT_META_IIF)
         .append(ex::cmp(nl::NFT_CMP_EQ, &lo_index().to_ne_bytes()))
@@ -435,7 +441,9 @@ mod tests {
         assert!(mon.contains(&"rule p80: log".to_string()));
         assert!(mon.contains(&"rule p80: ip saddr log".to_string()));
         // allow ports (here protected 22) are not sampled.
-        assert!(!mon.iter().any(|x| x.starts_with("rule p22:") && x.ends_with("log")));
+        assert!(!mon
+            .iter()
+            .any(|x| x.starts_with("rule p22:") && x.ends_with("log")));
     }
 
     #[test]
@@ -450,7 +458,12 @@ mod tests {
             let e = nl::parse_attrs(e);
             (nl::attr_str(&e, nl::NFTA_EXPR_NAME).as_deref() == Some("log")).then(|| {
                 let d = nl::parse_attrs(nl::attr(&e, nl::NFTA_EXPR_DATA).unwrap());
-                u16::from_be_bytes(nl::attr(&d, nl::NFTA_LOG_GROUP).unwrap().try_into().unwrap())
+                u16::from_be_bytes(
+                    nl::attr(&d, nl::NFTA_LOG_GROUP)
+                        .unwrap()
+                        .try_into()
+                        .unwrap(),
+                )
             })
         });
         assert_eq!(group, Some(105));

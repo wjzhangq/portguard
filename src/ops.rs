@@ -14,7 +14,7 @@ use crate::procfs::{self, Protos};
 use crate::proto::*;
 use crate::samples::Samples;
 use crate::state::State;
-use crate::types::{Config, Mac, Mode, PortConfig, Rule};
+use crate::types::{Config, Mac, Mode, Net, PortConfig, Rule};
 
 /// System access the command logic needs besides the rule backend.
 pub trait Sys {
@@ -23,6 +23,8 @@ pub trait Sys {
     fn kill(&self, c: &Conn) -> Result<()>;
     fn arp(&self) -> Vec<(Ipv4Addr, Mac)>;
     fn gateway_macs(&self) -> Vec<Mac>;
+    /// Docker bridge subnets whose sources are left out of samples.
+    fn docker_nets(&self) -> Vec<Net>;
     fn counters(&self) -> Result<BTreeMap<u16, ChainCounters>>;
     fn owners(&self, port: Option<u16>) -> Vec<crate::procfs::PortOwner>;
 }
@@ -45,6 +47,9 @@ impl Sys for RealSys {
     }
     fn gateway_macs(&self) -> Vec<Mac> {
         procfs::gateway_macs()
+    }
+    fn docker_nets(&self) -> Vec<Net> {
+        procfs::docker_nets()
     }
     fn owners(&self, port: Option<u16>) -> Vec<crate::procfs::PortOwner> {
         procfs::owners(port)
@@ -243,7 +248,7 @@ impl<B: Backend, S: Sys> Core<B, S> {
     }
 
     /// Periodic work (every 2 s): open ports, expired blacklist entries,
-    /// gateway MACs and sample pruning.
+    /// gateway MACs, Docker subnets and sample pruning.
     pub fn tick(&mut self) {
         let open = self.sys.listening();
         let ports: Vec<u16> = open.keys().copied().collect();
@@ -275,11 +280,13 @@ impl<B: Backend, S: Sys> Core<B, S> {
         gw.extend(self.state.config.gateway_macs.iter().copied());
         gw.sort();
         gw.dedup();
+        let docker = self.sys.docker_nets();
         let sc = &self.state.config.sample;
         let mut s = self.samples.lock().unwrap();
         s.gateways = gw;
         s.max_sources = sc.max_sources_per_port;
         s.max_age = sc.max_age.into();
+        s.ignored_nets = docker;
         s.prune(now);
     }
 

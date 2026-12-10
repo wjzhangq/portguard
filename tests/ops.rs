@@ -8,7 +8,7 @@ use portguard::procfs::{PortOwner, ProcInfo, Protos};
 use portguard::proto::*;
 use portguard::samples::Samples;
 use portguard::state::State;
-use portguard::types::{Mac, Mode};
+use portguard::types::{Mac, Mode, Net};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::net::Ipv4Addr;
@@ -21,6 +21,7 @@ struct FakeSys {
     killed: RefCell<Vec<Conn>>,
     arp: Vec<(Ipv4Addr, Mac)>,
     gateways: Vec<Mac>,
+    docker_nets: Vec<Net>,
     counters: RefCell<BTreeMap<u16, ChainCounters>>,
     owners: Vec<PortOwner>,
 }
@@ -57,6 +58,9 @@ impl Sys for FakeSys {
             .filter(|o| port.is_none_or(|p| p == o.port))
             .cloned()
             .collect()
+    }
+    fn docker_nets(&self) -> Vec<Net> {
+        self.docker_nets.clone()
     }
 }
 
@@ -345,7 +349,9 @@ fn sampling_unavailable() {
     let r = c.handle(&admin(), Request::SampleEnable { port: 80 });
     assert!(r.error.unwrap().contains("unavailable"));
     let r = c.handle(&admin(), Request::ConfigGet { port: 80 });
-    let Some(Data::Port(info)) = r.data else { panic!() };
+    let Some(Data::Port(info)) = r.data else {
+        panic!()
+    };
     let s = info.sampling.unwrap();
     assert!(s.unavailable.is_some() && s.nflog_group.is_none());
     // Reload keeps sampling off.

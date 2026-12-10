@@ -143,7 +143,8 @@ fn parse_rule(raw: RawRule, at: &str, allow_expiry: bool) -> Result<Rule> {
 
 /// Parse and validate YAML text. `now` is used to drop expired blacklist entries.
 pub fn parse(text: &str, now: chrono::DateTime<chrono::Utc>) -> Result<(Config, Vec<String>)> {
-    let raw: RawConfig = serde_yaml::from_str(text).map_err(|e| anyhow!("YAML parse error: {e}"))?;
+    let raw: RawConfig =
+        serde_yaml::from_str(text).map_err(|e| anyhow!("YAML parse error: {e}"))?;
     let mut warnings = Vec::new();
 
     let default_mode = match raw.default_mode.as_deref() {
@@ -200,7 +201,10 @@ pub fn parse(text: &str, now: chrono::DateTime<chrono::Utc>) -> Result<(Config, 
         for (i, r) in rp.whitelist.unwrap_or_default().into_iter().enumerate() {
             let rule = parse_rule(r, &format!("{at}.whitelist[{}]", i + 1), false)?;
             if pc.mac_only && rule.is_ip() {
-                bail!("{at}.whitelist[{}]: mac_only port cannot have IP rules", i + 1);
+                bail!(
+                    "{at}.whitelist[{}]: mac_only port cannot have IP rules",
+                    i + 1
+                );
             }
             if !pc.whitelist.iter().any(|x| x.value() == rule.value()) {
                 pc.whitelist.push(rule);
@@ -209,7 +213,10 @@ pub fn parse(text: &str, now: chrono::DateTime<chrono::Utc>) -> Result<(Config, 
         for (i, r) in rp.blacklist.unwrap_or_default().into_iter().enumerate() {
             let rule = parse_rule(r, &format!("{at}.blacklist[{}]", i + 1), true)?;
             if pc.mac_only && rule.is_ip() {
-                bail!("{at}.blacklist[{}]: mac_only port cannot have IP rules", i + 1);
+                bail!(
+                    "{at}.blacklist[{}]: mac_only port cannot have IP rules",
+                    i + 1
+                );
             }
             if rule.expires_at.is_some_and(|t| t <= now) {
                 warnings.push(format!("{at}: {EXPIRED_WARNING} {}", rule.value()));

@@ -40,7 +40,9 @@ pub struct Listener {
 /// The bind failed because another socket owns the group.
 fn group_taken(e: &anyhow::Error) -> bool {
     e.chain().any(|c| {
-        let code = c.downcast_ref::<std::io::Error>().and_then(|e| e.raw_os_error());
+        let code = c
+            .downcast_ref::<std::io::Error>()
+            .and_then(|e| e.raw_os_error());
         matches!(code, Some(libc::EPERM) | Some(libc::EBUSY))
     })
 }

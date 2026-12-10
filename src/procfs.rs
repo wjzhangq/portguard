@@ -5,7 +5,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::net::Ipv4Addr;
 
-use crate::types::Mac;
+use ipnet::Ipv4Net;
+
+use crate::types::{Mac, Net};
 
 /// Protocols a port is open on.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -125,6 +127,38 @@ pub fn parse_gateways(text: &str) -> Vec<Ipv4Addr> {
         .collect()
 }
 
+/// Docker bridge networks (docker0, docker_gwbridge, br-*) from
+/// /proc/net/route text. Destination and Mask are hex little-endian.
+pub fn parse_docker_nets(text: &str) -> Vec<Net> {
+    let mut out: Vec<Net> = text
+        .lines()
+        .skip(1)
+        .filter_map(|l| {
+            let f: Vec<&str> = l.split_whitespace().collect();
+            if f.len() < 8 || f[1].len() != 8 || f[1] == "00000000" {
+                return None;
+            }
+            let iface = f[0];
+            if iface != "docker0" && iface != "docker_gwbridge" && !iface.starts_with("br-") {
+                return None;
+            }
+            let dst = Ipv4Addr::from(u32::from_str_radix(f[1], 16).ok()?.to_le_bytes());
+            let mask = u32::from_str_radix(f[7], 16).ok()?;
+            let net = Ipv4Net::new(dst, mask.count_ones() as u8).ok()?;
+            Some(Net(net.trunc()))
+        })
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+pub fn docker_nets() -> Vec<Net> {
+    fs::read_to_string("/proc/net/route")
+        .map(|t| parse_docker_nets(&t))
+        .unwrap_or_default()
+}
+
 /// (IP, MAC) pairs of complete entries in /proc/net/arp text.
 pub fn parse_arp(text: &str) -> Vec<(Ipv4Addr, Mac)> {
     text.lines()
@@ -176,7 +210,6 @@ pub fn global_ipv6() -> Vec<String> {
         })
         .collect()
 }
-
 
 /// Max bytes of a command line kept for display.
 const CMDLINE_MAX: usize = 256;
@@ -333,7 +366,11 @@ fn snapshot() -> Snapshot {
         return s;
     };
     for entry in dir.flatten() {
-        let Some(pid) = entry.file_name().to_str().and_then(|n| n.parse::<u32>().ok()) else {
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|n| n.parse::<u32>().ok())
+        else {
             continue;
         };
         let Some(info) = read_proc(pid) else {
@@ -363,7 +400,9 @@ impl Snapshot {
             .flatten()
             .copied()
             .collect();
-        pids.iter().filter_map(|p| self.procs.get(p).cloned()).collect()
+        pids.iter()
+            .filter_map(|p| self.procs.get(p).cloned())
+            .collect()
     }
 }
 
@@ -372,7 +411,12 @@ impl Snapshot {
 fn socket_table(base: &str, skip_ephemeral: bool) -> BTreeMap<(u16, &'static str), BTreeSet<u64>> {
     let (lo, hi) = local_port_range();
     let mut out: BTreeMap<(u16, &'static str), BTreeSet<u64>> = BTreeMap::new();
-    for (file, proto) in [("tcp", "tcp"), ("tcp6", "tcp"), ("udp", "udp"), ("udp6", "udp")] {
+    for (file, proto) in [
+        ("tcp", "tcp"),
+        ("tcp6", "tcp"),
+        ("udp", "udp"),
+        ("udp6", "udp"),
+    ] {
         let Ok(text) = fs::read_to_string(format!("{base}/{file}")) else {
             continue;
         };
@@ -397,8 +441,8 @@ fn proxy_inner(snap: &Snapshot, cip: Ipv4Addr, cport: u16, proto: &str) -> Vec<P
     }
     for pid in reps.values() {
         let base = format!("/proc/{pid}/net");
-        let owns = fs::read_to_string(format!("{base}/fib_trie"))
-            .is_ok_and(|t| fib_trie_has_ip(&t, cip));
+        let owns =
+            fs::read_to_string(format!("{base}/fib_trie")).is_ok_and(|t| fib_trie_has_ip(&t, cip));
         if !owns {
             continue;
         }
@@ -449,27 +493,56 @@ mod tests {
     use super::*;
 
     #[test]
+    fn docker_nets_from_route() {
+        let text =
+            "Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT\n\
+eth0\t00000000\t0100000A\t0003\t0\t0\t0\t00000000\t0\t0\t0\n\
+eth0\t0000000A\t00000000\t0001\t0\t0\t0\t00FFFFFF\t0\t0\t0\n\
+docker0\t000011AC\t00000000\t0001\t0\t0\t0\t0000FFFF\t0\t0\t0\n\
+br-0123456789ab\t000012AC\t00000000\t0001\t0\t0\t0\t0000FFFF\t0\t0\t0\n\
+docker0\tbad\t00000000\t0001\t0\t0\t0\t0000FFFF\t0\t0\t0\n";
+        let nets: Vec<String> = parse_docker_nets(text)
+            .iter()
+            .map(|n| n.to_string())
+            .collect();
+        assert_eq!(nets, vec!["172.17.0.0/16", "172.18.0.0/16"]);
+    }
+
+    #[test]
     fn cgroup_v1_container_id() {
-        let text = "1:net_cls:/docker/3f2a9c1d0b7e8a6f5d4e3c2b1a0f9e8d7c6b5a4f3e2d1c0b9a8f7e6d5c4b3a2f\n";
-        assert_eq!(parse_cgroup_container(text), Some("3f2a9c1d0b7e".to_string()));
+        let text =
+            "1:net_cls:/docker/3f2a9c1d0b7e8a6f5d4e3c2b1a0f9e8d7c6b5a4f3e2d1c0b9a8f7e6d5c4b3a2f\n";
+        assert_eq!(
+            parse_cgroup_container(text),
+            Some("3f2a9c1d0b7e".to_string())
+        );
     }
 
     #[test]
     fn cgroup_v2_docker_scope() {
         let text = "1:rdma:/system.slice/docker-3f2a9c1d0b7e8a6f5d4e3c2b1a0f9e8d7c6b5a4f3e2d1c0b9a8f7e6d5c4b3a2f.scope\n";
-        assert_eq!(parse_cgroup_container(text), Some("3f2a9c1d0b7e".to_string()));
+        assert_eq!(
+            parse_cgroup_container(text),
+            Some("3f2a9c1d0b7e".to_string())
+        );
     }
 
     #[test]
     fn cgroup_cri_containerd() {
         let text = "1:cpu:/kubepods.slice/kubepods-burstable.slice/kubepods-burstable-pod123.scope/cri-containerd-abc123def4560000000000000000000000000000000000000000000000000000.scope\n";
-        assert_eq!(parse_cgroup_container(text), Some("abc123def456".to_string()));
+        assert_eq!(
+            parse_cgroup_container(text),
+            Some("abc123def456".to_string())
+        );
     }
 
     #[test]
     fn cgroup_libpod() {
         let text = "1:memory:/user.slice/user-1000.slice/user@1000.service/conmon.slice/libpod-0123456789abcccccccccccccccccccccccccccccccccccccccccccccccccccc.scope\n";
-        assert_eq!(parse_cgroup_container(text), Some("0123456789ab".to_string()));
+        assert_eq!(
+            parse_cgroup_container(text),
+            Some("0123456789ab".to_string())
+        );
     }
 
     #[test]

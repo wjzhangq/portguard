@@ -8,7 +8,7 @@ use std::net::Ipv4Addr;
 use std::time::Duration;
 
 use crate::nflog::Event;
-use crate::types::Mac;
+use crate::types::{Mac, Net};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Source {
@@ -27,6 +27,8 @@ pub struct Samples {
     pub max_age: Duration,
     /// Gateway MACs (detected and configured); ignored when aggregating.
     pub gateways: Vec<Mac>,
+    /// Docker bridge subnets whose sources are dropped from samples.
+    pub ignored_nets: Vec<Net>,
     ports: BTreeMap<u16, HashMap<(Ipv4Addr, Option<Mac>), Source>>,
 }
 
@@ -36,12 +38,17 @@ impl Samples {
             max_sources,
             max_age,
             gateways: Vec::new(),
+            ignored_nets: Vec::new(),
             ports: BTreeMap::new(),
         }
     }
 
     pub fn record(&mut self, e: &Event, now: DateTime<Utc>) {
         if self.max_sources == 0 {
+            return;
+        }
+        // Drop Docker-internal sources.
+        if self.ignored_nets.iter().any(|n| n.contains(e.src)) {
             return;
         }
         let mac = e.mac.filter(|m| !self.gateways.contains(m));
@@ -70,11 +77,15 @@ impl Samples {
         s.last_seen = now;
     }
 
-    /// Drop sources not seen within `max_age` and trim to `max_sources`.
+    /// Drop sources not seen within `max_age` or inside `ignored_nets`, and
+    /// trim to `max_sources`.
     pub fn prune(&mut self, now: DateTime<Utc>) {
         let age = chrono::Duration::from_std(self.max_age).unwrap_or(chrono::Duration::MAX);
+        let ignored = &self.ignored_nets;
         for port in self.ports.values_mut() {
-            port.retain(|_, s| now - s.last_seen <= age);
+            port.retain(|_, s| {
+                now - s.last_seen <= age && !ignored.iter().any(|n| n.contains(s.ip))
+            });
             while port.len() > self.max_sources {
                 let k = *port.iter().min_by_key(|(_, s)| s.last_seen).unwrap().0;
                 port.remove(&k);
@@ -148,6 +159,25 @@ mod tests {
             .iter()
             .all(|(_, x)| x.ip != Ipv4Addr::new(8, 8, 8, 8)));
         s.prune(t0 + chrono::Duration::hours(2));
+        assert!(s.list(None).is_empty());
+    }
+
+    #[test]
+    fn ignores_docker_nets() {
+        let t0: DateTime<Utc> = "2026-12-09T00:00:00Z".parse().unwrap();
+        let mut s = Samples::new(100, Duration::from_secs(3600));
+        s.ignored_nets = vec!["172.17.0.0/16".parse().unwrap()];
+        s.record(&ev(80, [172, 17, 0, 4], Some("7a:a0:e8:6c:c3:c4")), t0);
+        s.record(&ev(80, [203, 0, 113, 5], None), t0);
+        let list = s.list(Some(80));
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].1.ip, Ipv4Addr::new(203, 0, 113, 5));
+
+        // Entries recorded before a bridge was detected are removed by prune().
+        let mut s = Samples::new(100, Duration::from_secs(3600));
+        s.record(&ev(80, [172, 18, 0, 2], None), t0);
+        s.ignored_nets = vec!["172.18.0.0/16".parse().unwrap()];
+        s.prune(t0);
         assert!(s.list(None).is_empty());
     }
 }

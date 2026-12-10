@@ -39,7 +39,9 @@ impl FromStr for Mode {
             "deny" => Ok(Mode::Deny),
             "allow" => Ok(Mode::Allow),
             "monitor" => Ok(Mode::Monitor),
-            _ => Err(format!("invalid mode {s:?}, expected deny / allow / monitor")),
+            _ => Err(format!(
+                "invalid mode {s:?}, expected deny / allow / monitor"
+            )),
         }
     }
 }
@@ -128,13 +130,17 @@ impl FromStr for Net {
     fn from_str(s: &str) -> Result<Self, String> {
         let s = s.trim();
         if s.contains(':') {
-            return Err(format!("{s:?} is not an IPv4 address, only IPv4 is supported"));
+            return Err(format!(
+                "{s:?} is not an IPv4 address, only IPv4 is supported"
+            ));
         }
         let net = if s.contains('/') {
             s.parse::<Ipv4Net>()
                 .map_err(|_| format!("invalid IPv4 CIDR {s:?}"))?
         } else {
-            let ip: Ipv4Addr = s.parse().map_err(|_| format!("invalid IPv4 address {s:?}"))?;
+            let ip: Ipv4Addr = s
+                .parse()
+                .map_err(|_| format!("invalid IPv4 address {s:?}"))?;
             Ipv4Net::new(ip, 32).unwrap()
         };
         Ok(Net(net.trunc()))

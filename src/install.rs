@@ -59,7 +59,10 @@ WantedBy=multi-user.target
 /// write never leaves a truncated file behind.
 pub fn write_file(path: &Path, content: &str, mode: u32, force: bool) -> Result<()> {
     if !force && path.exists() {
-        bail!("{} already exists, use --force to overwrite", path.display());
+        bail!(
+            "{} already exists, use --force to overwrite",
+            path.display()
+        );
     }
     let dir = path
         .parent()

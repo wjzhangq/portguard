@@ -18,8 +18,8 @@ use crate::auth;
 use crate::backend::{Backend, NftBackend};
 use crate::config;
 use crate::nflog;
-use crate::plan::DEFAULT_NFLOG_GROUP;
 use crate::ops::{Caller, Core, RealSys};
+use crate::plan::DEFAULT_NFLOG_GROUP;
 use crate::procfs;
 use crate::proto::{Level, Request, Response, MAX_REQUEST};
 use crate::samples::Samples;
@@ -66,7 +66,8 @@ async fn serve(path: PathBuf) -> Result<()> {
         tracing::warn!("global IPv6 address {a}: IPv6 traffic is not filtered by portguard");
     }
     // Bind NFLOG first: the initial rules need the group number.
-    let (nflog, sampling_error) = match nflog::Listener::bind_any(DEFAULT_NFLOG_GROUP, NFLOG_GROUPS) {
+    let (nflog, sampling_error) = match nflog::Listener::bind_any(DEFAULT_NFLOG_GROUP, NFLOG_GROUPS)
+    {
         Ok((l, group)) => {
             tracing::info!("sampling via NFLOG group {group}");
             (Some((l, group)), None)
@@ -186,7 +187,11 @@ pub fn lock_pid_file(path: &Path) -> Result<std::fs::File> {
         if e.raw_os_error() == Some(libc::EWOULDBLOCK) {
             let mut pid = String::new();
             let _ = f.read_to_string(&mut pid);
-            bail!("another portguard daemon is running (pid {}, lock {})", pid.trim(), path.display());
+            bail!(
+                "another portguard daemon is running (pid {}, lock {})",
+                pid.trim(),
+                path.display()
+            );
         }
         return Err(anyhow::Error::from(e).context(format!("lock {}", path.display())));
     }
