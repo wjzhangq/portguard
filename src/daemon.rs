@@ -311,34 +311,45 @@ async fn client(
     };
     // NSS (getpwuid_r / getgrouplist) can block on remote directories; do it
     // outside the Core lock so ticks and other clients stay responsive.
+    // After NSS, re-check group names under the lock: a reload may have
+    // changed them during the lookup, in which case we auth again.
     let resp = tokio::task::spawn_blocking(move || {
-        let (rg, ag) = {
-            let c = core.lock().unwrap();
-            (
-                c.state.config.read_group.clone(),
-                c.state.config.admin_group.clone(),
-            )
-        };
-        // Groups are resolved per request, so membership changes apply at once.
-        let (user, level) = auth::level(uid, &rg, &ag);
         let need = if req.is_admin() {
             Level::Admin
         } else {
             Level::Read
         };
-        if level < need {
-            let groups = match (need, rg.is_empty(), ag.is_empty()) {
-                (Level::Admin, _, true) | (_, true, true) => "only root is allowed".to_string(),
-                (Level::Admin, _, false) => format!("join group {ag}"),
-                (_, false, false) => format!("join group {rg} or {ag}"),
-                (_, true, false) => format!("join group {ag}"),
-                (_, false, true) => format!("join group {rg}"),
+        // Bound retries so a pathological reload storm cannot spin forever.
+        for _ in 0..8 {
+            let (rg, ag) = {
+                let c = core.lock().unwrap();
+                (
+                    c.state.config.read_group.clone(),
+                    c.state.config.admin_group.clone(),
+                )
             };
-            tracing::warn!(target: "audit", uid, user = %user, "{req:?} -> refused: permission denied");
-            return Response::err(format!("permission denied, {groups}"));
+            // Groups are resolved per request, so membership changes apply at once.
+            let (user, level) = auth::level(uid, &rg, &ag);
+            if level < need {
+                let groups = match (need, rg.is_empty(), ag.is_empty()) {
+                    (Level::Admin, _, true) | (_, true, true) => {
+                        "only root is allowed".to_string()
+                    }
+                    (Level::Admin, _, false) => format!("join group {ag}"),
+                    (_, false, false) => format!("join group {rg} or {ag}"),
+                    (_, true, false) => format!("join group {ag}"),
+                    (_, false, true) => format!("join group {rg}"),
+                };
+                tracing::warn!(target: "audit", uid, user = %user, "{req:?} -> refused: permission denied");
+                return Response::err(format!("permission denied, {groups}"));
+            }
+            let mut c = core.lock().unwrap();
+            if c.state.config.read_group != rg || c.state.config.admin_group != ag {
+                continue;
+            }
+            return c.handle(&Caller { uid, user, level }, req);
         }
-        let mut c = core.lock().unwrap();
-        c.handle(&Caller { uid, user, level }, req)
+        Response::err("permission check raced with config reload, retry")
     })
     .await
     .expect("auth/handle task panicked");
