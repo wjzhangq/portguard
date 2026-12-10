@@ -1,14 +1,15 @@
 //! WebSocket session with the management server (protocol.md v1):
-//! hello / welcome, op replay, sync, cmd, reports, and reconnect with
-//! exponential backoff. The token is only ever put in the Upgrade
-//! request header; it is never logged.
+//! hello / pending / welcome, op replay, sync, cmd, reports, SSH login
+//! events, and reconnect with exponential backoff. The server identifies
+//! the client by the MAC of the interface used for the connection.
 
 use super::msg::{
-    self, decode_cmd, Capabilities, CmdData, CmdResult, Envelope, ErrorMsg, ErrorObj, Event,
-    Hello, Interface, Op, OpAck, PortReportRow, PortsReport, SampleSort, SamplesArgs,
-    StatsReport, SyncResult, Welcome,
+    self, decode_cmd, Capabilities, CmdData, CmdResult, Envelope, ErrorMsg, ErrorObj, Event, Hello,
+    Interface, Op, OpAck, Pending, PortReportRow, PortsReport, ProcsReport, SampleSort,
+    SamplesArgs, SshAck, SshEvents, StatsReport, SyncResult, Welcome,
 };
 use super::policy::{apply_sync, policy_of};
+use super::ssh::SshAudit;
 use super::store::Store;
 use crate::backend::Backend;
 use crate::ops::{Caller, Core, Sys};
@@ -22,11 +23,12 @@ use tokio::net::TcpStream;
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::{sleep_until, timeout, Instant};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
-use tokio_tungstenite::tungstenite::http::{header::AUTHORIZATION, HeaderValue};
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_tungstenite::tungstenite::protocol::{CloseFrame, WebSocketConfig};
 use tokio_tungstenite::tungstenite::{Error as WsError, Message};
-use tokio_tungstenite::{connect_async_tls_with_config, Connector, MaybeTlsStream, WebSocketStream};
+use tokio_tungstenite::{
+    connect_async_tls_with_config, Connector, MaybeTlsStream, WebSocketStream,
+};
 
 type Ws = WebSocketStream<MaybeTlsStream<TcpStream>>;
 type Shared<T> = Arc<Mutex<T>>;
@@ -35,12 +37,17 @@ const MAX_MESSAGE: usize = 1 << 20;
 const PING_EVERY: Duration = Duration::from_secs(20);
 const READ_DEADLINE: Duration = Duration::from_secs(60);
 const PORTS_EVERY: Duration = Duration::from_secs(300);
+const PROCS_EVERY: Duration = Duration::from_secs(300);
+/// New SSH events are merged for this long before sending.
+const SSH_DELAY: Duration = Duration::from_secs(1);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 const WELCOME_TIMEOUT: Duration = Duration::from_secs(30);
 /// A synced session held this long resets the backoff counter.
 const STABLE_AFTER: Duration = Duration::from_secs(60);
 const CAP: u64 = 60;
 const CAP_LONG: u64 = 300;
+
+pub type SshState = std::result::Result<Arc<SshAudit>, String>;
 
 /// Messages from the daemon to the client task.
 #[derive(Debug)]
@@ -64,7 +71,11 @@ impl Handle {
     /// Ask the session to say goodbye and stop; gives up after 3 s.
     pub async fn shutdown(self, reason: &str) {
         let (done, wait) = oneshot::channel();
-        if self.tx.send(ToClient::Shutdown(reason.to_string(), done)).is_ok() {
+        if self
+            .tx
+            .send(ToClient::Shutdown(reason.to_string(), done))
+            .is_ok()
+        {
             let _ = timeout(Duration::from_secs(3), wait).await;
         }
         self.task.abort();
@@ -72,26 +83,36 @@ impl Handle {
 }
 
 /// Start the client task. It reconnects forever until shut down.
-pub fn spawn<B, S>(core: Shared<Core<B, S>>, store: Shared<Store>, server: ServerConfig) -> Handle
+/// `ssh` is the SSH audit collector, or why it is unavailable.
+pub fn spawn<B, S>(
+    core: Shared<Core<B, S>>,
+    store: Shared<Store>,
+    server: ServerConfig,
+    ssh: SshState,
+) -> Handle
 where
     B: Backend + Send + 'static,
     S: Sys + Send + 'static,
 {
     let (tx, rx) = mpsc::unbounded_channel();
-    let task = tokio::spawn(run(core, store, server, rx));
+    let task = tokio::spawn(run(core, store, server, ssh, rx));
     Handle { tx, task }
 }
 
 /// Run `f` on the blocking pool (Core and Store use std mutexes and do
 /// file / netlink I/O).
 async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
-    tokio::task::spawn_blocking(f).await.expect("remote client task panicked")
+    tokio::task::spawn_blocking(f)
+        .await
+        .expect("remote client task panicked")
 }
 
 /// Exponential backoff with jitter (protocol.md 4.1): uniform in
 /// `[delay/2, delay]`, `delay = min(cap, 2^attempt)` seconds.
 pub fn backoff(attempt: u32, cap_secs: u64) -> Duration {
-    let delay_ms = 1000u64.saturating_mul(1u64 << attempt.min(20)).min(cap_secs * 1000);
+    let delay_ms = 1000u64
+        .saturating_mul(1u64 << attempt.min(20))
+        .min(cap_secs * 1000);
     let half = delay_ms / 2;
     Duration::from_millis(half + msg::random_below(delay_ms - half + 1))
 }
@@ -119,7 +140,12 @@ impl rustls::client::danger::ServerCertVerifier for NoVerify {
         cert: &rustls::pki_types::CertificateDer<'_>,
         dss: &rustls::DigitallySignedStruct,
     ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls12_signature(message, cert, dss, &self.0.signature_verification_algorithms)
+        rustls::crypto::verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &self.0.signature_verification_algorithms,
+        )
     }
 
     fn verify_tls13_signature(
@@ -128,7 +154,12 @@ impl rustls::client::danger::ServerCertVerifier for NoVerify {
         cert: &rustls::pki_types::CertificateDer<'_>,
         dss: &rustls::DigitallySignedStruct,
     ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls13_signature(message, cert, dss, &self.0.signature_verification_algorithms)
+        rustls::crypto::verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &self.0.signature_verification_algorithms,
+        )
     }
 
     fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
@@ -157,7 +188,7 @@ fn connector(server: &ServerConfig) -> Result<Option<Connector>> {
 struct End {
     /// When the session became synced, if it did.
     synced_at: Option<Instant>,
-    /// Use the 300 s backoff cap (401/403, 4004, 4008, 4010).
+    /// Use the 300 s backoff cap (4008, 4011, unsupported_protocol).
     long_cap: bool,
     /// Server asked us to wait at least this long.
     retry_after: Option<u64>,
@@ -165,31 +196,37 @@ struct End {
     stop: bool,
 }
 
-async fn connect(server: &ServerConfig) -> Result<Ws, (anyhow::Error, bool)> {
-    let mut req = server.url.as_str().into_client_request().map_err(|e| (anyhow!("invalid server url: {e}"), false))?;
-    let auth = HeaderValue::from_str(&format!("Bearer {}", server.token))
-        .map_err(|_| (anyhow!("server.token contains invalid header characters"), false))?;
-    req.headers_mut().insert(AUTHORIZATION, auth);
+async fn connect(server: &ServerConfig) -> Result<Ws> {
+    let req = server
+        .url
+        .as_str()
+        .into_client_request()
+        .map_err(|e| anyhow!("invalid server url: {e}"))?;
     let cfg = WebSocketConfig::default()
         .max_message_size(Some(MAX_MESSAGE))
         .max_frame_size(Some(MAX_MESSAGE));
-    let conn = connector(server).map_err(|e| (e, false))?;
-    match timeout(CONNECT_TIMEOUT, connect_async_tls_with_config(req, Some(cfg), true, conn)).await {
-        Err(_) => Err((anyhow!("connect timed out"), false)),
+    let conn = connector(server)?;
+    match timeout(
+        CONNECT_TIMEOUT,
+        connect_async_tls_with_config(req, Some(cfg), true, conn),
+    )
+    .await
+    {
+        Err(_) => Err(anyhow!("connect timed out")),
         Ok(Ok((ws, _))) => Ok(ws),
-        Ok(Err(WsError::Http(resp))) => {
-            let st = resp.status().as_u16();
-            let long = st == 401 || st == 403;
-            let why = if long { " (token rejected)" } else { "" };
-            Err((anyhow!("server refused upgrade: HTTP {st}{why}"), long))
-        }
-        // Display of tungstenite errors does not include request headers.
-        Ok(Err(e)) => Err((anyhow!("connect failed: {e}"), false)),
+        Ok(Err(WsError::Http(resp))) => Err(anyhow!(
+            "server refused upgrade: HTTP {}",
+            resp.status().as_u16()
+        )),
+        Ok(Err(e)) => Err(anyhow!("connect failed: {e}")),
     }
 }
 
 fn close_frame(code: u16, reason: &str) -> Message {
-    Message::Close(Some(CloseFrame { code: CloseCode::from(code), reason: reason.into() }))
+    Message::Close(Some(CloseFrame {
+        code: CloseCode::from(code),
+        reason: reason.into(),
+    }))
 }
 
 fn text(env: &Envelope) -> Message {
@@ -197,7 +234,9 @@ fn text(env: &Envelope) -> Message {
 }
 
 fn read_trim(path: &str) -> String {
-    std::fs::read_to_string(path).map(|s| s.trim().to_string()).unwrap_or_default()
+    std::fs::read_to_string(path)
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default()
 }
 
 fn boot_id() -> String {
@@ -207,7 +246,11 @@ fn boot_id() -> String {
 pub(crate) fn interfaces() -> Vec<Interface> {
     crate::procfs::interfaces()
         .into_iter()
-        .map(|i| Interface { name: i.name, mac: i.mac, ipv4: i.ipv4 })
+        .map(|i| Interface {
+            name: i.name,
+            mac: i.mac,
+            ipv4: i.ipv4,
+        })
         .collect()
 }
 
@@ -228,13 +271,13 @@ fn on_close(frame: Option<&CloseFrame>, end: &mut End) {
     };
     let code = u16::from(f.code);
     match code {
-        4004 => tracing::warn!("server closed the session: token revoked (4004)"),
+        4004 => tracing::warn!("server closed the session: approval revoked or client deleted (4004); approval is needed again"),
         4008 => tracing::error!("server does not support protocol {} (4008), upgrade portguard", msg::PROTOCOL),
-        4010 => tracing::error!("client_ip already used by another machine (4010), check for an IP conflict"),
+        4011 => tracing::error!("this machine was rejected by the server administrator (4011)"),
         4003 => tracing::info!("session replaced by a newer connection from this machine (4003)"),
         _ => tracing::info!("server closed the connection: {code} {}", f.reason),
     }
-    if matches!(code, 4004 | 4008 | 4010) {
+    if matches!(code, 4008 | 4011) {
         end.long_cap = true;
     }
 }
@@ -248,6 +291,33 @@ struct Sess<B: Backend, S: Sys> {
     sent_upto: u64,
     stats_every: Duration,
     end: End,
+    ssh: SshState,
+    /// Highest SSH event seq sent in this session.
+    ssh_sent: u64,
+    /// A batch waits for `ssh_ack`; the next one goes out after it.
+    ssh_inflight: bool,
+    /// Send pending SSH events at this time (merges bursts).
+    ssh_due: Option<Instant>,
+    /// (port, proto, pid) set of the last `procs_report`.
+    procs_last: Option<Vec<(u16, String, u32)>>,
+}
+
+/// MAC of the interface holding `ip`, lowercase with colons.
+fn mac_for(ip: &str, ifaces: &[Interface]) -> Option<String> {
+    ifaces
+        .iter()
+        .find(|i| i.ipv4.iter().any(|a| a.split('/').next() == Some(ip)))
+        .and_then(|i| i.mac.map(|m| m.to_string()))
+}
+
+/// For connections through an interface without a MAC (lo, tun,
+/// wireguard): the first other interface by name that has a non-zero MAC.
+fn fallback_mac(ifaces: &[Interface]) -> Option<String> {
+    let mut v: Vec<&Interface> = ifaces.iter().filter(|i| i.name != "lo").collect();
+    v.sort_by(|a, b| a.name.cmp(&b.name));
+    v.into_iter()
+        .filter_map(|i| i.mac.map(|m| m.to_string()))
+        .find(|m| m != "00:00:00:00:00:00")
 }
 
 impl<B, S> Sess<B, S>
@@ -264,15 +334,29 @@ where
     async fn hello(&mut self) -> Result<()> {
         let client_ip = local_ip(&self.ws);
         let (core, store) = (self.core.clone(), self.store.clone());
+        let ssh = self.ssh.clone();
         let hello = blocking(move || {
             let c = core.lock().unwrap();
             let s = store.lock().unwrap();
+            let interfaces = interfaces();
+            let mac = mac_for(&client_ip, &interfaces)
+                .or_else(|| {
+                    let m = fallback_mac(&interfaces)?;
+                    tracing::warn!(
+                        "interface for {client_ip} has no MAC address; identifying as {m}"
+                    );
+                    Some(m)
+                })
+                .unwrap_or_default();
+            let ssh_last_seq = ssh.as_ref().map_or(0, |a| a.log.lock().unwrap().last_seq());
             Hello {
+                mac,
+                ssh_last_seq,
                 protocol: msg::PROTOCOL,
                 agent_version: env!("CARGO_PKG_VERSION").to_string(),
                 hostname: read_trim("/proc/sys/kernel/hostname"),
                 client_ip,
-                interfaces: interfaces(),
+                interfaces,
                 machine_id: read_trim("/etc/machine-id"),
                 boot_id: boot_id(),
                 kernel: read_trim("/proc/sys/kernel/osrelease"),
@@ -284,12 +368,21 @@ where
                     nflog_group: c.state.nflog_group,
                     conntrack: true,
                     rule_hits: false,
+                    procs_report: true,
+                    ssh_audit: ssh.is_ok(),
+                    ssh_audit_unavailable: ssh.as_ref().err().cloned(),
                 },
                 protected_ports: c.state.config.protected_ports.to_vec(),
             }
         })
         .await;
-        tracing::info!(client_ip = %hello.client_ip, revision = hello.revision, last_seq = hello.last_seq, "connected, sending hello");
+        if hello.mac.is_empty() {
+            return Err(anyhow!(
+                "no MAC address found for local address {:?}",
+                hello.client_ip
+            ));
+        }
+        tracing::info!(mac = %hello.mac, client_ip = %hello.client_ip, revision = hello.revision, last_seq = hello.last_seq, "connected, sending hello");
         self.send(&Envelope::new("hello", hello)).await
     }
 }
@@ -327,7 +420,10 @@ where
                 }
             },
             Message::Binary(_) => {
-                let _ = self.ws.send(close_frame(1003, "binary frames are not supported")).await;
+                let _ = self
+                    .ws
+                    .send(close_frame(1003, "binary frames are not supported"))
+                    .await;
                 Err(anyhow!("server sent a binary frame, closed with 1003"))
             }
             Message::Close(f) => {
@@ -353,34 +449,87 @@ where
         }
     }
 
-    /// Wait for `welcome`, record what the server already has, append a
-    /// snapshot when asked, then replay pending ops.
-    async fn welcome(&mut self) -> Result<()> {
-        let deadline = Instant::now() + WELCOME_TIMEOUT;
-        let env = loop {
-            match timeout(deadline - Instant::now(), self.read()).await {
-                Err(_) => return Err(anyhow!("no welcome from server within {}s", WELCOME_TIMEOUT.as_secs())),
-                Ok(r) => match r? {
-                    Read::Closed => return Err(anyhow!("connection closed before welcome")),
-                    Read::Other => continue,
-                    Read::Env(e) if e.kind == "welcome" => break e,
-                    Read::Env(e) if e.kind == "error" => {
-                        self.on_error(&e);
-                        return Err(anyhow!("server sent error instead of welcome"));
+    /// Wait for `welcome`. After `pending` the connection stays open with
+    /// heartbeats only until an administrator approves it. Returns
+    /// `Ok(None)` if the daemon shut down meanwhile.
+    async fn wait_welcome(
+        &mut self,
+        rx: &mut mpsc::UnboundedReceiver<ToClient>,
+    ) -> Result<Option<Envelope>> {
+        let mut welcome_by = Some(Instant::now() + WELCOME_TIMEOUT);
+        let mut deadline = Instant::now() + READ_DEADLINE;
+        let mut ping = tokio::time::interval_at(Instant::now() + PING_EVERY, PING_EVERY);
+        loop {
+            let until = welcome_by.map_or(deadline, |w| w.min(deadline));
+            tokio::select! {
+                r = self.read() => {
+                    deadline = Instant::now() + READ_DEADLINE;
+                    match r? {
+                        Read::Closed => return Err(anyhow!("connection closed before welcome")),
+                        Read::Other => {}
+                        Read::Env(e) if e.kind == "welcome" => return Ok(Some(e)),
+                        Read::Env(e) if e.kind == "pending" => {
+                            let p = e.parse::<Pending>().unwrap_or_default();
+                            tracing::warn!(client_id = %p.client_id, "waiting for administrator approval on the server");
+                            welcome_by = None;
+                        }
+                        Read::Env(e) if e.kind == "error" => {
+                            self.on_error(&e);
+                            // not_approved is informational; rejected is followed by 4011.
+                            if welcome_by.is_some() {
+                                return Err(anyhow!("server sent error instead of welcome"));
+                            }
+                        }
+                        Read::Env(e) => tracing::warn!("ignoring {} before welcome", e.kind),
                     }
-                    Read::Env(e) => tracing::warn!("ignoring {} before welcome", e.kind),
+                }
+                _ = sleep_until(until) => {
+                    if welcome_by.is_some_and(|w| Instant::now() >= w) {
+                        return Err(anyhow!("no welcome from server within {}s", WELCOME_TIMEOUT.as_secs()));
+                    }
+                    let _ = self.ws.send(close_frame(4009, "heartbeat timeout")).await;
+                    return Err(anyhow!("no data from server for {}s", READ_DEADLINE.as_secs()));
+                }
+                _ = ping.tick() => self.ws.send(Message::Ping(Vec::new().into())).await?,
+                m = rx.recv() => match m {
+                    // Ops stay in the store and are replayed after welcome.
+                    Some(ToClient::Op(_)) | Some(ToClient::PortsChanged) | Some(ToClient::Event(_)) => {}
+                    Some(ToClient::Shutdown(_, done)) => {
+                        self.end.stop = true;
+                        let _ = self.ws.send(close_frame(1000, "shutdown")).await;
+                        let _ = done.send(());
+                        return Ok(None);
+                    }
+                    None => {
+                        self.end.stop = true;
+                        let _ = self.ws.send(close_frame(1000, "shutdown")).await;
+                        return Ok(None);
+                    }
                 },
             }
-        };
+        }
+    }
+
+    /// Record what the server already has, append a snapshot when asked,
+    /// then replay pending ops and SSH events.
+    async fn welcome(&mut self, env: Envelope) -> Result<()> {
         let w: Welcome = env.parse().map_err(|e| anyhow!("{}", e.message))?;
         let skew = (chrono::Utc::now() - env.ts).num_seconds();
         if skew.abs() > 30 {
-            tracing::warn!("clock differs from the server by {skew}s; rule expiry times may be off");
+            tracing::warn!(
+                "clock differs from the server by {skew}s; rule expiry times may be off"
+            );
         }
         if w.stats_interval_secs > 0 {
             self.stats_every = Duration::from_secs(w.stats_interval_secs.max(5));
         }
-        tracing::info!(client_id = %w.client_id, acked_seq = w.acked_seq, snapshot = w.snapshot_required, "welcome");
+        tracing::info!(client_id = %w.client_id, acked_seq = w.acked_seq, ssh_acked_seq = w.ssh_acked_seq, snapshot = w.snapshot_required, "welcome");
+        self.ssh_sent = w.ssh_acked_seq;
+        if let Ok(a) = self.ssh.clone() {
+            let acked = w.ssh_acked_seq;
+            blocking(move || a.log.lock().unwrap().ack(acked)).await?;
+            self.ssh_due = Some(Instant::now());
+        }
         let (core, store) = (self.core.clone(), self.store.clone());
         let ops = blocking(move || -> Result<Vec<Op>> {
             let c = core.lock().unwrap();
@@ -431,7 +580,13 @@ where
     /// `sync`: replace the whole policy, then report ports and stats.
     async fn handle_sync(&mut self, env: &Envelope) -> Result<()> {
         let res = match env.parse::<msg::Sync>() {
-            Err(e) => SyncResult { ok: false, revision: 0, warnings: vec![], messages: vec![], error: Some(e) },
+            Err(e) => SyncResult {
+                ok: false,
+                revision: 0,
+                warnings: vec![],
+                messages: vec![],
+                error: Some(e),
+            },
             Ok(sync) => {
                 let (core, store) = (self.core.clone(), self.store.clone());
                 blocking(move || {
@@ -443,7 +598,13 @@ where
                             if let Err(e) = s.set_revision(rev, true) {
                                 tracing::error!("saving remote state: {e:#}");
                             }
-                            SyncResult { ok: true, revision: rev, warnings, messages, error: None }
+                            SyncResult {
+                                ok: true,
+                                revision: rev,
+                                warnings,
+                                messages,
+                                error: None,
+                            }
                         }
                         Err(e) => {
                             let old = s.state.revision;
@@ -451,7 +612,13 @@ where
                                 tracing::error!("saving remote state: {e:#}");
                             }
                             let err = ErrorObj::new(code_of(&e), format!("{e:#}"));
-                            SyncResult { ok: false, revision: old, warnings: vec![], messages: vec![], error: Some(err) }
+                            SyncResult {
+                                ok: false,
+                                revision: old,
+                                warnings: vec![],
+                                messages: vec![],
+                                error: Some(err),
+                            }
                         }
                     }
                 })
@@ -459,11 +626,16 @@ where
             }
         };
         if res.ok {
-            tracing::info!(revision = res.revision, warnings = res.warnings.len(), "sync applied");
+            tracing::info!(
+                revision = res.revision,
+                warnings = res.warnings.len(),
+                "sync applied"
+            );
         } else if let Some(e) = &res.error {
             tracing::warn!("sync failed: {}", e.message);
         }
-        self.send(&Envelope::reply("sync_result", &env.id, res)).await?;
+        self.send(&Envelope::reply("sync_result", &env.id, res))
+            .await?;
         self.ports_report().await?;
         self.stats_report().await
     }
@@ -471,12 +643,25 @@ where
     /// `cmd`: run one command as a remote admin.
     async fn handle_cmd(&mut self, env: &Envelope) -> Result<()> {
         let (core, store) = (self.core.clone(), self.store.clone());
-        let parsed = env.parse::<CmdData>().and_then(|c| decode_cmd(&c).map(|(r, p)| (c, r, p)));
+        let parsed = env
+            .parse::<CmdData>()
+            .and_then(|c| decode_cmd(&c).map(|(r, p)| (c, r, p)));
         let (res, changed) = blocking(move || -> (CmdResult, bool) {
             let mut c = core.lock().unwrap();
             let mut s = store.lock().unwrap();
             let cur = s.state.revision;
-            let fail = |e: ErrorObj| (CmdResult { ok: false, revision: cur, messages: vec![], error: Some(e), result: None }, false);
+            let fail = |e: ErrorObj| {
+                (
+                    CmdResult {
+                        ok: false,
+                        revision: cur,
+                        messages: vec![],
+                        error: Some(e),
+                        result: None,
+                    },
+                    false,
+                )
+            };
             let (cmd, req, paging) = match parsed {
                 Ok(x) => x,
                 Err(e) => return fail(e),
@@ -485,7 +670,10 @@ where
             let needs_rev = modifying && !matches!(req, Request::SampleClear { .. });
             if needs_rev {
                 if !s.state.synced {
-                    return fail(ErrorObj::new(ErrorCode::NotSynced, "policy not synced; send sync first"));
+                    return fail(ErrorObj::new(
+                        ErrorCode::NotSynced,
+                        "policy not synced; send sync first",
+                    ));
                 }
                 if cmd.revision != Some(cur + 1) {
                     return fail(ErrorObj::new(
@@ -520,7 +708,8 @@ where
             (r, ok && modifying)
         })
         .await;
-        self.send(&Envelope::reply("cmd_result", &env.id, res)).await?;
+        self.send(&Envelope::reply("cmd_result", &env.id, res))
+            .await?;
         if changed {
             self.ports_report().await?;
         }
@@ -539,7 +728,11 @@ where
         async move {
             let ack = ack.map_err(|e| anyhow!("bad op_ack: {}", e.message))?;
             for r in ack.results.iter().filter(|r| !r.accepted) {
-                tracing::warn!("server rejected op {}: {}", r.seq, r.reason.as_deref().unwrap_or("no reason"));
+                tracing::warn!(
+                    "server rejected op {}: {}",
+                    r.seq,
+                    r.reason.as_deref().unwrap_or("no reason")
+                );
             }
             tracing::debug!(acked_seq = ack.acked_seq, revision = ack.revision, "op_ack");
             blocking(move || store.lock().unwrap().ack(ack.acked_seq, ack.revision)).await
@@ -575,14 +768,90 @@ where
             PortsReport { revision, ports }
         })
         .await;
-        self.send(&Envelope::new("ports_report", rep)).await
+        self.send(&Envelope::new("ports_report", rep)).await?;
+        self.procs_report(false).await
+    }
+
+    /// `procs_report` (protocol.md 7.4): sent when the (port, proto, pid)
+    /// set changed since the last one, or always when `force`.
+    async fn procs_report(&mut self, force: bool) -> Result<()> {
+        let core = self.core.clone();
+        let (rep, key) = blocking(move || {
+            let c = core.lock().unwrap();
+            let open: std::collections::BTreeSet<u16> = c.open.keys().copied().collect();
+            let mut procs = crate::ops::proc_rows(c.sys.owners(None));
+            procs.retain(|r| open.contains(&r.port));
+            let key: Vec<(u16, String, u32)> = procs
+                .iter()
+                .map(|r| (r.port, r.proto.clone(), r.pid))
+                .collect();
+            let truncated = procs.len() > msg::MAX_PROCS;
+            procs.truncate(msg::MAX_PROCS);
+            (ProcsReport { procs, truncated }, key)
+        })
+        .await;
+        if !force && self.procs_last.as_ref() == Some(&key) {
+            return Ok(());
+        }
+        self.procs_last = Some(key);
+        self.send(&Envelope::new("procs_report", rep)).await
+    }
+
+    /// Send the next batch of unsent SSH events, one batch in flight.
+    async fn ssh_send(&mut self) -> Result<()> {
+        self.ssh_due = None;
+        let Ok(a) = self.ssh.clone() else {
+            return Ok(());
+        };
+        if self.ssh_inflight {
+            return Ok(());
+        }
+        let after = self.ssh_sent;
+        let batch = blocking(move || {
+            let mut l = a.log.lock().unwrap();
+            let events = l.batch(after);
+            let dropped = if events.is_empty() {
+                0
+            } else {
+                l.take_dropped()
+            };
+            SshEvents { dropped, events }
+        })
+        .await;
+        let Some(last) = batch.events.last().map(|e| e.seq) else {
+            return Ok(());
+        };
+        tracing::debug!(count = batch.events.len(), last, "sending ssh_events");
+        self.ssh_sent = last;
+        self.ssh_inflight = true;
+        self.send(&Envelope::new("ssh_events", batch)).await
+    }
+
+    async fn handle_ssh_ack(&mut self, env: &Envelope) -> Result<()> {
+        let ack = env
+            .parse::<SshAck>()
+            .map_err(|e| anyhow!("bad ssh_ack: {}", e.message))?;
+        self.ssh_inflight = false;
+        if let Ok(a) = self.ssh.clone() {
+            blocking(move || a.log.lock().unwrap().ack(ack.acked_seq)).await?;
+        }
+        self.ssh_send().await
     }
 
     async fn stats_report(&mut self) -> Result<()> {
         let core = self.core.clone();
         let stats = blocking(move || core.lock().unwrap().stats(None)).await;
         match stats {
-            Ok(stats) => self.send(&Envelope::new("stats_report", StatsReport { boot_id: boot_id(), stats })).await,
+            Ok(stats) => {
+                self.send(&Envelope::new(
+                    "stats_report",
+                    StatsReport {
+                        boot_id: boot_id(),
+                        stats,
+                    },
+                ))
+                .await
+            }
             Err(e) => {
                 tracing::warn!("reading counters for stats_report: {e:#}");
                 Ok(())
@@ -604,10 +873,16 @@ where
     /// Main loop after `welcome`. Returns when the connection ends.
     async fn run_loop(&mut self, rx: &mut mpsc::UnboundedReceiver<ToClient>) -> Result<()> {
         let mut ping = tokio::time::interval(PING_EVERY);
-        let mut stats = tokio::time::interval_at(Instant::now() + self.stats_every, self.stats_every);
+        let mut stats =
+            tokio::time::interval_at(Instant::now() + self.stats_every, self.stats_every);
         let mut ports = tokio::time::interval_at(Instant::now() + PORTS_EVERY, PORTS_EVERY);
+        let mut procs = tokio::time::interval_at(Instant::now() + PROCS_EVERY, PROCS_EVERY);
+        let ssh = self.ssh.clone().ok();
+        let never = std::future::pending::<()>();
+        tokio::pin!(never);
         let mut deadline = Instant::now() + READ_DEADLINE;
         loop {
+            let ssh_due = self.ssh_due;
             tokio::select! {
                 r = self.read() => {
                     deadline = Instant::now() + READ_DEADLINE;
@@ -624,6 +899,11 @@ where
                 _ = ping.tick() => self.ws.send(Message::Ping(Vec::new().into())).await?,
                 _ = stats.tick() => self.stats_report().await?,
                 _ = ports.tick() => self.ports_report().await?,
+                _ = procs.tick() => self.procs_report(true).await?,
+                _ = async { match &ssh { Some(a) => a.notify.notified().await, None => (&mut never).await } } => {
+                    self.ssh_due.get_or_insert(Instant::now() + SSH_DELAY);
+                }
+                _ = sleep_until(ssh_due.unwrap_or(deadline)), if ssh_due.is_some() => self.ssh_send().await?,
                 m = rx.recv() => match m {
                     Some(ToClient::Op(op)) => self.send_op(op).await?,
                     Some(ToClient::PortsChanged) => self.ports_report().await?,
@@ -658,6 +938,7 @@ where
             }
             "cmd" => self.handle_cmd(env).await,
             "op_ack" => self.handle_op_ack(env).await,
+            "ssh_ack" => self.handle_ssh_ack(env).await,
             "error" => {
                 self.on_error(env);
                 Ok(())
@@ -674,12 +955,20 @@ where
 fn shutdown_event(reason: &str) -> Event {
     let mut extra = serde_json::Map::new();
     extra.insert("reason".into(), reason.into());
-    Event { event: "shutdown".into(), extra }
+    Event {
+        event: "shutdown".into(),
+        extra,
+    }
 }
 
 /// Reconnect loop. Never gives up; ends only on shutdown.
-async fn run<B, S>(core: Shared<Core<B, S>>, store: Shared<Store>, server: ServerConfig, mut rx: mpsc::UnboundedReceiver<ToClient>)
-where
+async fn run<B, S>(
+    core: Shared<Core<B, S>>,
+    store: Shared<Store>,
+    server: ServerConfig,
+    ssh: SshState,
+    mut rx: mpsc::UnboundedReceiver<ToClient>,
+) where
     B: Backend + Send + 'static,
     S: Sys + Send + 'static,
 {
@@ -687,19 +976,32 @@ where
     loop {
         let mut end = End::default();
         match connect(&server).await {
-            Err((e, long)) => {
-                tracing::warn!("connecting to {}: {e:#}", server.url);
-                end.long_cap = long;
-            }
+            Err(e) => tracing::warn!("connecting to {}: {e:#}", server.url),
             Ok(ws) => {
-                let mut s = Sess { ws, core: core.clone(), store: store.clone(), sent_upto: 0, stats_every: Duration::from_secs(60), end };
-                let r = match s.hello().await {
-                    Ok(()) => match s.welcome().await {
-                        Ok(()) => s.run_loop(&mut rx).await,
-                        Err(e) => Err(e),
-                    },
-                    Err(e) => Err(e),
+                let mut s = Sess {
+                    ws,
+                    core: core.clone(),
+                    store: store.clone(),
+                    sent_upto: 0,
+                    stats_every: Duration::from_secs(60),
+                    end,
+                    ssh: ssh.clone(),
+                    ssh_sent: 0,
+                    ssh_inflight: false,
+                    ssh_due: None,
+                    procs_last: None,
                 };
+                let r = async {
+                    s.hello().await?;
+                    match s.wait_welcome(&mut rx).await? {
+                        None => Ok(()),
+                        Some(env) => {
+                            s.welcome(env).await?;
+                            s.run_loop(&mut rx).await
+                        }
+                    }
+                }
+                .await;
                 if let Err(e) = r {
                     tracing::warn!("remote session ended: {e:#}");
                 } else if !s.end.stop {
@@ -744,16 +1046,73 @@ mod tests {
     use super::*;
 
     #[test]
+    fn mac_for_local_ip() {
+        let ifaces = vec![
+            Interface {
+                name: "lo".into(),
+                mac: None,
+                ipv4: vec!["127.0.0.1/8".into()],
+            },
+            Interface {
+                name: "eth0".into(),
+                mac: Some("00:16:3E:01:02:03".parse().unwrap()),
+                ipv4: vec!["10.0.1.178/24".into()],
+            },
+        ];
+        assert_eq!(
+            mac_for("10.0.1.178", &ifaces).as_deref(),
+            Some("00:16:3e:01:02:03")
+        );
+        assert_eq!(mac_for("127.0.0.1", &ifaces), None);
+        assert_eq!(mac_for("10.0.1.17", &ifaces), None);
+        assert_eq!(fallback_mac(&ifaces).as_deref(), Some("00:16:3e:01:02:03"));
+        assert_eq!(fallback_mac(&ifaces[..1]), None);
+    }
+
+    #[test]
+    fn close_codes_long_cap() {
+        for (code, long) in [
+            (4011, true),
+            (4008, true),
+            (4004, false),
+            (4003, false),
+            (4010, false),
+        ] {
+            let mut end = End::default();
+            on_close(
+                Some(&CloseFrame {
+                    code: CloseCode::from(code),
+                    reason: "".into(),
+                }),
+                &mut end,
+            );
+            assert_eq!(end.long_cap, long, "{code}");
+        }
+    }
+
+    #[test]
     fn backoff_bounds() {
         for _ in 0..200 {
             let d = backoff(0, CAP);
-            assert!(d >= Duration::from_millis(500) && d <= Duration::from_secs(1), "{d:?}");
+            assert!(
+                d >= Duration::from_millis(500) && d <= Duration::from_secs(1),
+                "{d:?}"
+            );
             let d = backoff(3, CAP);
-            assert!(d >= Duration::from_secs(4) && d <= Duration::from_secs(8), "{d:?}");
+            assert!(
+                d >= Duration::from_secs(4) && d <= Duration::from_secs(8),
+                "{d:?}"
+            );
             let d = backoff(40, CAP);
-            assert!(d >= Duration::from_secs(30) && d <= Duration::from_secs(60), "{d:?}");
+            assert!(
+                d >= Duration::from_secs(30) && d <= Duration::from_secs(60),
+                "{d:?}"
+            );
             let d = backoff(40, CAP_LONG);
-            assert!(d >= Duration::from_secs(150) && d <= Duration::from_secs(300), "{d:?}");
+            assert!(
+                d >= Duration::from_secs(150) && d <= Duration::from_secs(300),
+                "{d:?}"
+            );
         }
     }
 }

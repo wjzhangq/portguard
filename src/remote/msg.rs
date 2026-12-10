@@ -100,6 +100,12 @@ pub struct Capabilities {
     pub nflog_group: Option<u16>,
     pub conntrack: bool,
     pub rule_hits: bool,
+    #[serde(default)]
+    pub procs_report: bool,
+    #[serde(default)]
+    pub ssh_audit: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssh_audit_unavailable: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -107,6 +113,8 @@ pub struct Hello {
     pub protocol: u32,
     pub agent_version: String,
     pub hostname: String,
+    /// MAC of the interface holding `client_ip`; the server's client key.
+    pub mac: String,
     pub client_ip: String,
     pub interfaces: Vec<Interface>,
     pub machine_id: String,
@@ -114,6 +122,8 @@ pub struct Hello {
     pub kernel: String,
     pub revision: u64,
     pub last_seq: u64,
+    /// Highest SSH event seq in the local log (0 if none).
+    pub ssh_last_seq: u64,
     pub capabilities: Capabilities,
     pub protected_ports: Vec<u16>,
 }
@@ -133,6 +143,57 @@ pub struct Welcome {
     pub stats_interval_secs: u64,
     #[serde(default)]
     pub snapshot_required: bool,
+    #[serde(default)]
+    pub ssh_acked_seq: u64,
+}
+
+/// `pending`: the MAC waits for administrator approval (protocol.md 3.3).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Pending {
+    #[serde(default)]
+    pub client_id: String,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub message: String,
+}
+
+/// Max rows in one `procs_report` (protocol.md 7.4).
+pub const MAX_PROCS: usize = 1024;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProcsReport {
+    pub procs: Vec<crate::proto::ProcRow>,
+    pub truncated: bool,
+}
+
+/// One SSH login result (protocol.md 7.5).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SshEvent {
+    pub seq: u64,
+    pub at: DateTime<Utc>,
+    /// `success` or `failure`.
+    pub result: String,
+    pub user: String,
+    pub src_ip: String,
+    pub src_port: u16,
+    pub method: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_fingerprint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    pub sshd_pid: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SshEvents {
+    pub dropped: u64,
+    pub events: Vec<SshEvent>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SshAck {
+    pub acked_seq: u64,
 }
 
 /// A whitelist/blacklist rule on the wire: exactly one of `ip` / `mac`.
@@ -366,11 +427,16 @@ impl CmdResult {
             } else {
                 resp.code.unwrap_or(ErrorCode::InvalidArgument)
             };
-            Some(ErrorObj::new(code, resp.error.unwrap_or_else(|| "command failed".into())))
+            Some(ErrorObj::new(
+                code,
+                resp.error.unwrap_or_else(|| "command failed".into()),
+            ))
         } else {
             None
         };
-        let result = resp.data.map(|d| serde_json::to_value(d).unwrap_or(Value::Null));
+        let result = resp
+            .data
+            .map(|d| serde_json::to_value(d).unwrap_or(Value::Null));
         Self {
             ok: resp.ok,
             revision,
@@ -466,6 +532,51 @@ mod tests {
     use super::*;
 
     #[test]
+    fn welcome_pending_defaults() {
+        let w: Welcome =
+            serde_json::from_value(serde_json::json!({"protocol": 1, "ssh_acked_seq": 7})).unwrap();
+        assert_eq!(
+            (w.ssh_acked_seq, w.acked_seq, w.stats_interval_secs),
+            (7, 0, 60)
+        );
+        let p: Pending =
+            serde_json::from_value(serde_json::json!({"client_id": "agt_1", "status": "pending"}))
+                .unwrap();
+        assert_eq!(p.client_id, "agt_1");
+    }
+
+    #[test]
+    fn hello_fields() {
+        let h = Hello {
+            protocol: PROTOCOL,
+            agent_version: "x".into(),
+            hostname: "h".into(),
+            mac: "00:16:3e:01:02:03".into(),
+            client_ip: "10.0.0.5".into(),
+            interfaces: vec![],
+            machine_id: "m".into(),
+            boot_id: "b".into(),
+            kernel: "k".into(),
+            revision: 1,
+            last_seq: 2,
+            ssh_last_seq: 3,
+            capabilities: Capabilities {
+                procs_report: true,
+                ssh_audit: false,
+                ssh_audit_unavailable: Some("no journald".into()),
+                ..Default::default()
+            },
+            protected_ports: vec![22],
+        };
+        let v = serde_json::to_value(&h).unwrap();
+        assert_eq!(v["mac"], "00:16:3e:01:02:03");
+        assert_eq!(v["ssh_last_seq"], 3);
+        assert_eq!(v["capabilities"]["procs_report"], true);
+        assert_eq!(v["capabilities"]["ssh_audit_unavailable"], "no journald");
+        assert!(v.get("token").is_none());
+    }
+
+    #[test]
     fn envelope_roundtrip() {
         let data = serde_json::json!({"foo": "bar"});
         let env = Envelope::new("test", data.clone());
@@ -533,7 +644,11 @@ mod tests {
         let (req, _) = decode_cmd(&cmd).unwrap();
         match req {
             Request::SetMode {
-                port, mode, force, keep_established, ..
+                port,
+                mode,
+                force,
+                keep_established,
+                ..
             } => {
                 assert_eq!(port, 80);
                 assert_eq!(mode, Mode::Allow);
@@ -555,7 +670,9 @@ mod tests {
         let (req, _) = decode_cmd(&cmd).unwrap();
         match req {
             Request::SetMode {
-                force, keep_established, ..
+                force,
+                keep_established,
+                ..
             } => {
                 assert!(force);
                 assert!(!keep_established);

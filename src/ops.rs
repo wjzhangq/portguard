@@ -312,7 +312,11 @@ impl<B: Backend, S: Sys> Core<B, S> {
     }
 
     /// Delete tracked connections to `port` that satisfy `pred`.
-    pub(crate) fn cut(&self, port: u16, pred: impl Fn(&Conn, &[(Ipv4Addr, Mac)]) -> bool) -> String {
+    pub(crate) fn cut(
+        &self,
+        port: u16,
+        pred: impl Fn(&Conn, &[(Ipv4Addr, Mac)]) -> bool,
+    ) -> String {
         let conns = match self.sys.conns() {
             Ok(c) => c,
             Err(e) => {
@@ -784,6 +788,7 @@ impl<B: Backend, S: Sys> Core<B, S> {
 
     pub(crate) fn ports(&self) -> Vec<PortRow> {
         let cfg = &self.state.config;
+        let procs = proc_rows(self.sys.owners(None));
         self.managed()
             .into_iter()
             .map(|port| {
@@ -797,6 +802,7 @@ impl<B: Backend, S: Sys> Core<B, S> {
                     mode: cfg.port_mode(port),
                     whitelist: pc.map_or(0, |p| p.whitelist.len()),
                     blacklist: pc.map_or(0, |p| p.blacklist.len()),
+                    procs: procs.iter().filter(|r| r.port == port).cloned().collect(),
                 }
             })
             .collect()

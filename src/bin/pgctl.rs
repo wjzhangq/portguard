@@ -317,16 +317,35 @@ fn print(data: Data) {
                         (_, b) => format!("{b} blacklist"),
                     };
                     let state = if p.open { "open" } else { "closed" };
+                    let mut procs: Vec<String> = vec![];
+                    for r in &p.procs {
+                        let mut s = format!("{}({})", r.name, r.pid);
+                        if let Some(c) = &r.container {
+                            s.push_str(&format!("[{c}]"));
+                        }
+                        if !procs.contains(&s) {
+                            procs.push(s);
+                        }
+                    }
+                    let procs = if procs.is_empty() {
+                        "-".to_string()
+                    } else {
+                        procs.join(",")
+                    };
                     vec![
                         p.port.to_string(),
                         proto.into(),
                         state.into(),
                         p.mode.to_string(),
                         rules,
+                        procs,
                     ]
                 })
                 .collect();
-            table(&["PORT", "PROTOCOL", "STATE", "MODE", "RULES"], rows);
+            table(
+                &["PORT", "PROTOCOL", "STATE", "MODE", "RULES", "PROCESS"],
+                rows,
+            );
         }
         Data::Stats { stats } => {
             let rows = stats

@@ -36,7 +36,7 @@ pub struct Store {
     pub ops: Vec<Op>,
 }
 
-fn open_0600(path: &Path, append: bool) -> Result<File> {
+pub(crate) fn open_0600(path: &Path, append: bool) -> Result<File> {
     let mut o = OpenOptions::new();
     o.create(true).write(true).mode(0o600);
     if append {
@@ -44,11 +44,12 @@ fn open_0600(path: &Path, append: bool) -> Result<File> {
     } else {
         o.truncate(true);
     }
-    o.open(path).with_context(|| format!("open {}", path.display()))
+    o.open(path)
+        .with_context(|| format!("open {}", path.display()))
 }
 
 /// Write `data` to `path` via a temp file + fsync + rename.
-fn write_atomic(path: &Path, data: &[u8]) -> Result<()> {
+pub(crate) fn write_atomic(path: &Path, data: &[u8]) -> Result<()> {
     let tmp = path.with_extension("tmp");
     let mut f = open_0600(&tmp, false)?;
     f.write_all(data)?;
@@ -70,8 +71,9 @@ impl Store {
             .with_context(|| format!("create {}", dir.display()))?;
         let sp = dir.join("remote.json");
         let state = match fs::read(&sp) {
-            Ok(b) => serde_json::from_slice(&b)
-                .with_context(|| format!("parse {}", sp.display()))?,
+            Ok(b) => {
+                serde_json::from_slice(&b).with_context(|| format!("parse {}", sp.display()))?
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => RemoteState::default(),
             Err(e) => return Err(e).with_context(|| format!("read {}", sp.display())),
         };
@@ -98,7 +100,10 @@ impl Store {
     }
 
     pub fn save_state(&self) -> Result<()> {
-        write_atomic(&self.dir.join("remote.json"), &serde_json::to_vec(&self.state)?)
+        write_atomic(
+            &self.dir.join("remote.json"),
+            &serde_json::to_vec(&self.state)?,
+        )
     }
 
     fn oplog_path(&self) -> PathBuf {
@@ -270,7 +275,9 @@ mod tests {
     fn compaction_to_snapshot() {
         let d = tempfile::tempdir().unwrap();
         let mut s = Store::open(d.path()).unwrap();
-        s.ops = (1..=MAX_OPS as u64).map(|i| Op { seq: i, ..op() }).collect();
+        s.ops = (1..=MAX_OPS as u64)
+            .map(|i| Op { seq: i, ..op() })
+            .collect();
         s.state.last_seq = MAX_OPS as u64;
         let o = s.append(op(), policy).unwrap();
         assert_eq!(o.source, "snapshot");

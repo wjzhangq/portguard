@@ -76,7 +76,10 @@ pub fn record<B: Backend, S: Sys>(
         op
     } else {
         let mut op = new_op("pgctl", Some(user.into()));
-        if let Request::ListAdd { ttl_secs: Some(t), .. } = req {
+        if let Request::ListAdd {
+            ttl_secs: Some(t), ..
+        } = req
+        {
             let ttl = chrono::Duration::seconds(i64::try_from(*t).unwrap_or(i64::MAX / 1000));
             op.expires_at = op.at.checked_add_signed(ttl);
         }
@@ -99,11 +102,16 @@ pub fn record_reload<B: Backend, S: Sys>(link: &SharedLink, c: &Core<B, S>) {
 fn event(name: &str, key: &str, value: serde_json::Value) -> Event {
     let mut extra = serde_json::Map::new();
     extra.insert(key.into(), value);
-    Event { event: name.into(), extra }
+    Event {
+        event: name.into(),
+        extra,
+    }
 }
 
 async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
-    tokio::task::spawn_blocking(f).await.expect("remote link task panicked")
+    tokio::task::spawn_blocking(f)
+        .await
+        .expect("remote link task panicked")
 }
 
 /// Owned by the daemon main loop.
@@ -120,6 +128,9 @@ pub struct Remote<B: Backend, S: Sys> {
     /// Interfaces last reported, and as seen on the previous tick.
     ifaces: Vec<Interface>,
     seen_ifaces: Vec<Interface>,
+    /// SSH audit collector, started with the first session and kept for
+    /// the daemon's lifetime.
+    ssh: Option<client::SshState>,
 }
 
 impl<B, S> Remote<B, S>
@@ -144,6 +155,7 @@ where
             sampling_error,
             seen_ifaces: ifaces.clone(),
             ifaces,
+            ssh: None,
         }
     }
 
@@ -171,8 +183,23 @@ where
             }
         };
         tracing::info!("remote management via {}", server.url);
-        let h = client::spawn(self.core.clone(), store.clone(), server);
-        *self.link.lock().unwrap() = Some(Link { store, tx: h.tx.clone() });
+        let ssh = match &self.ssh {
+            Some(s) => s.clone(),
+            None => {
+                let dir = self.dir.clone();
+                let s = blocking(move || super::ssh::start(&dir)).await;
+                if let Err(e) = &s {
+                    tracing::warn!("ssh login audit unavailable: {e}");
+                }
+                self.ssh = Some(s.clone());
+                s
+            }
+        };
+        let h = client::spawn(self.core.clone(), store.clone(), server, ssh);
+        *self.link.lock().unwrap() = Some(Link {
+            store,
+            tx: h.tx.clone(),
+        });
         self.handle = Some(h);
     }
 
@@ -205,7 +232,11 @@ where
         // A failing apply repeats every tick; report each distinct error once.
         if failed != self.last_failed {
             if let Some(e) = &failed {
-                send(ToClient::Event(event("apply_failed", "error", e.clone().into())));
+                send(ToClient::Event(event(
+                    "apply_failed",
+                    "error",
+                    e.clone().into(),
+                )));
             }
             self.last_failed = failed;
         }
@@ -225,7 +256,11 @@ where
             self.seen_ifaces = ifaces;
         } else if ifaces != self.ifaces {
             let v = serde_json::to_value(&ifaces).unwrap_or_default();
-            send(ToClient::Event(event("interfaces_changed", "interfaces", v)));
+            send(ToClient::Event(event(
+                "interfaces_changed",
+                "interfaces",
+                v,
+            )));
             self.ifaces = ifaces;
         }
     }

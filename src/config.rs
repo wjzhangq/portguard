@@ -56,7 +56,6 @@ struct RawConfig {
 #[serde(deny_unknown_fields)]
 struct RawServer {
     url: String,
-    token: String,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     insecure: bool,
 }
@@ -125,18 +124,7 @@ pub fn file_sha256(path: &Path) -> Result<String> {
 pub fn load(path: &Path) -> Result<Loaded> {
     let data = fs::read(path).with_context(|| format!("read config file {}", path.display()))?;
     let text = std::str::from_utf8(&data).context("config file is not valid UTF-8")?;
-    let (config, mut warnings) = parse(text, chrono::Utc::now())?;
-    if config.server.is_some() {
-        if let Ok(meta) = fs::metadata(path) {
-            if meta.permissions().mode() & 0o077 != 0 {
-                warnings.push(format!(
-                    "{} contains the server token but is readable by group/other; run chmod 600 {}",
-                    path.display(),
-                    path.display()
-                ));
-            }
-        }
-    }
+    let (config, warnings) = parse(text, chrono::Utc::now())?;
     Ok(Loaded {
         config,
         sha256: sha256_hex(&data),
@@ -296,12 +284,8 @@ pub fn parse(text: &str, now: chrono::DateTime<chrono::Utc>) -> Result<(Config, 
             if !(lower.starts_with("ws://") || lower.starts_with("wss://")) {
                 bail!("server.url: must start with ws:// or wss://");
             }
-            if s.token.trim().is_empty() {
-                bail!("server.token: must not be empty");
-            }
             Some(ServerConfig {
                 url: s.url,
-                token: s.token,
                 insecure: s.insecure,
             })
         }
@@ -388,7 +372,6 @@ pub fn to_yaml(c: &Config) -> Result<String> {
         ports,
         server: c.server.as_ref().map(|s| RawServer {
             url: s.url.clone(),
-            token: s.token.clone(),
             insecure: s.insecure,
         }),
     };
@@ -540,7 +523,7 @@ ports:
     }
 
     const REMOTE: &str = r#"
-server: { url: "wss://pg.example.com/ws", token: "s3cret-token" }
+server: { url: "wss://pg.example.com/ws" }
 ports:
   8080:
     mode: monitor
@@ -559,35 +542,38 @@ ports:
         let (c, w) = parse(REMOTE, now()).unwrap();
         let s = c.server.as_ref().unwrap();
         assert_eq!(s.url, "wss://pg.example.com/ws");
-        assert_eq!(s.token, "s3cret-token");
         assert!(!s.insecure);
         assert_eq!(
             c.ports[&8080].sampling,
-            Some(SampleCtl { enabled: false, rate: None })
+            Some(SampleCtl {
+                enabled: false,
+                rate: None
+            })
         );
         assert_eq!(
             c.ports[&9090].sampling,
-            Some(SampleCtl { enabled: true, rate: Some(50) })
+            Some(SampleCtl {
+                enabled: true,
+                rate: Some(50)
+            })
         );
         // Dropped with a warning on a non-monitor port.
         assert_eq!(c.ports[&3306].sampling, None);
         assert!(w.iter().any(|w| w.contains("sampling ignored")), "{w:?}");
-        assert!(!format!("{c:?}").contains("s3cret-token"));
     }
 
     #[test]
     fn server_validation() {
         let bad = [
-            "server: { url: \"https://x/ws\", token: t }",
-            "server: { url: \"wss://x/ws\", token: \"\" }",
-            "server: { url: \"wss://x/ws\" }",
-            "server: { url: \"wss://x/ws\", token: t, extra: 1 }",
+            "server: { url: \"https://x/ws\" }",
+            "server: { url: \"wss://x/ws\", token: t }",
+            "server: { url: \"wss://x/ws\", extra: 1 }",
             "ports: {80: {mode: monitor, sampling: {bogus: 1}}}",
         ];
         for b in bad {
             assert!(parse(b, now()).is_err(), "should fail: {b}");
         }
-        let (c, _) = parse("server: { url: \"WS://x/ws\", token: t, insecure: true }", now()).unwrap();
+        let (c, _) = parse("server: { url: \"WS://x/ws\", insecure: true }", now()).unwrap();
         assert!(c.server.unwrap().insecure);
     }
 
@@ -603,11 +589,5 @@ ports:
         assert_eq!(loaded.config.server, c.server);
         assert_eq!(loaded.config.ports[&8080].sampling, c.ports[&8080].sampling);
         assert_eq!(loaded.config.ports[&9090].sampling, c.ports[&9090].sampling);
-        assert!(!loaded.warnings.iter().any(|w| w.contains("chmod 600")));
-        // Group/other readable file with a token: warn on load.
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
-        let loaded = load(&path).unwrap();
-        assert!(loaded.warnings.iter().any(|w| w.contains("chmod 600")));
-        assert!(!loaded.warnings.iter().any(|w| w.contains("s3cret-token")));
     }
 }

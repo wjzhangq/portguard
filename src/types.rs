@@ -254,24 +254,12 @@ impl Default for SampleCtl {
 }
 
 /// Remote management server connection settings.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServerConfig {
     /// `ws://` or `wss://` URL.
     pub url: String,
-    /// Bearer token. Never logged: `Debug` redacts it.
-    pub token: String,
     /// Skip TLS certificate verification (self-signed servers).
     pub insecure: bool,
-}
-
-impl fmt::Debug for ServerConfig {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("ServerConfig")
-            .field("url", &self.url)
-            .field("token", &"<redacted>")
-            .field("insecure", &self.insecure)
-            .finish()
-    }
 }
 
 /// Sampling configuration.
@@ -313,18 +301,6 @@ mod tests {
         assert!(n.contains("10.0.0.200".parse().unwrap()));
         assert!("::1".parse::<Net>().is_err());
         assert!("10.0.0.0/33".parse::<Net>().is_err());
-    }
-
-    #[test]
-    fn server_debug_redacts_token() {
-        let s = ServerConfig {
-            url: "wss://x/ws".into(),
-            token: "sk_secret".into(),
-            insecure: false,
-        };
-        let d = format!("{s:?}");
-        assert!(!d.contains("sk_secret"), "{d}");
-        assert!(d.contains("redacted"), "{d}");
     }
 
     #[test]

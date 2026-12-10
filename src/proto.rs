@@ -230,6 +230,9 @@ pub struct PortRow {
     pub mode: Mode,
     pub whitelist: usize,
     pub blacklist: usize,
+    /// Processes listening on the port (protocol.md 7.4).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub procs: Vec<ProcRow>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

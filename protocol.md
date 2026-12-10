@@ -28,12 +28,10 @@
 ```yaml
 server:
   url: wss://pg.example.com/ws
-  token: pgt_3f9a...                 # 服务端生成
 ```
 
 - 不配置 `server` 段时，守护进程不连接服务端，行为与现在相同。
-- 配置文件含 token，守护进程写回配置时必须以 `0600` 权限创建文件；启动时发现文件对 group 或 other 可读，记录警告。
-- `pgctl` 的任何输出和日志都不显示 token。
+- 客户端没有凭据。服务端用连接网卡的 MAC 标识机器，新机器须经管理员批准，见第 3 节。
 
 ## 2. 消息格式
 
@@ -62,7 +60,8 @@ server:
 
 | 方向  | `type`         | 是否应答      | 说明                                  |
 | ----- | -------------- | ------------- | ------------------------------------- |
-| C → S | `hello`        | `welcome`     | 认证后的第一条消息，上报客户端信息    |
+| C → S | `hello`        | `welcome` / `pending` | 连接后的第一条消息，上报客户端信息 |
+| S → C | `pending`      | 否            | 该 MAC 待管理员批准，连接保持         |
 | S → C | `welcome`      | 否            | 确认会话，下发运行参数                |
 | S → C | `sync`         | `sync_result` | 下发完整策略，客户端整体替换          |
 | C → S | `sync_result`  | 否            | 策略应用结果                          |
@@ -71,8 +70,11 @@ server:
 | C → S | `op`           | `op_ack`      | 本地操作（pgctl、reload）同步到服务端 |
 | S → C | `op_ack`       | 否            | 服务端确认已记录本地操作              |
 | C → S | `ports_report` | 否            | 端口信息全量上报                      |
+| C → S | `procs_report` | 否            | 进程信息全量上报                      |
 | C → S | `stats_report` | 否            | 流量统计上报                          |
 | C → S | `event`        | 否            | 客户端事件（如采样不可用）            |
+| C → S | `ssh_events`   | `ssh_ack`     | SSH 登录事件批量上报，见 7.5 节       |
+| S → C | `ssh_ack`      | 否            | 服务端确认已记录 SSH 事件             |
 | 双向  | `error`        | 否            | 协议级错误，通常随后关闭连接          |
 
 ### 2.2 错误对象
@@ -93,39 +95,55 @@ server:
 | `unavailable`                      | 功能当前不可用（如 NFLOG 采样不可用）                       |
 | `revision_mismatch`                | 指令的 `revision` 不等于客户端当前修订号加 1，见第 6 节     |
 | `not_synced`                       | 客户端尚未成功应用 `sync`，拒绝修改类指令                   |
+| `not_approved`                     | 该 MAC 尚未批准，服务端忽略 `hello` 以外的业务消息          |
+| `rejected`                         | 该 MAC 已被管理员拒绝，随后以 `4011` 关闭                   |
 | `unknown_type` / `unknown_command` | 不认识的消息类型或指令                                      |
 | `internal`                         | 客户端内部错误（如内核下发失败），之前的策略保持生效        |
 
 ## 3. 认证流程
 
-token 由服务端生成，是客户端连接服务端的唯一凭据。管理员把 token 写入客户端配置的 `server.token`。多台客户端可以使用同一个 token，服务端用 `hello.client_ip`（客户端连接服务端所用的本机 IP）区分它们，每台客户端有独立的策略和修订号。
+客户端连接服务端时不携带凭据。服务端用 `hello.mac`（客户端连接服务端所用网卡的 MAC 地址）唯一标识一台客户端，每台客户端有独立的策略和修订号。`client_ip`、`hostname`、`machine_id` 只用于展示和审计。
+
+服务端为每个 MAC 维护审批状态：
+
+| 状态       | 含义                         | 服务端对 `hello` 的处理                                  |
+| ---------- | ---------------------------- | -------------------------------------------------------- |
+| （未知）   | 该 MAC 第一次连接            | 新建记录，状态设为 `pending`，回复 `pending`             |
+| `pending`  | 等待管理员审批               | 更新上报的主机名、IP 等信息，回复 `pending`，保持连接   |
+| `approved` | 管理员已批准                 | 回复 `welcome`，进入正常流程                             |
+| `rejected` | 管理员已拒绝                 | 发送 `error`（`code: rejected`）后以 `4011` 关闭        |
 
 ```
 客户端                                              服务端
-  │  TLS 握手                                          │
-  │  HTTP Upgrade  Authorization: Bearer <token>       │
-  │ ─────────────────────────────────────────────────▶ │ 校验 token
-  │ ◀───────────────────────────────── 101 Switching   │ （失败：401 / 403，不升级）
-  │  hello                                             │
-  │ ─────────────────────────────────────────────────▶ │ 校验协议版本
-  │ ◀──────────────────────────────────────── welcome  │ 含 acked_seq
+  │  TLS 握手 + HTTP Upgrade（不带凭据）               │
+  │ ◀───────────────────────────────── 101 Switching   │
+  │  hello（mac、hostname、client_ip ...）             │
+  │ ─────────────────────────────────────────────────▶ │ 校验协议版本，查 MAC 状态
+  │ ◀──────────────────────────────────────── pending  │ 新 MAC 或待审批
+  │  ping / pong（只保持心跳）                         │
+  │ ◀────────────────────────────────────────────────▶ │ 管理员在后台批准
+  │ ◀──────────────────────────────────────── welcome  │ 含 acked_seq、ssh_acked_seq
   │  op ...（补传 seq > acked_seq 的本地操作）         │
   │ ─────────────────────────────────────────────────▶ │
   │ ◀───────────────────────────────────────── op_ack  │
   │ ◀─────────────────────────────────────────── sync  │ 完整策略
   │  sync_result                                       │
   │ ─────────────────────────────────────────────────▶ │
-  │  ports_report、stats_report                        │
+  │  ports_report、procs_report、stats_report、        │
+  │  ssh_events（补传 seq > ssh_acked_seq）            │
   │ ─────────────────────────────────────────────────▶ │
   │ ◀──────────────────────────────────── cmd ...      │ 进入正常会话
 ```
 
-1. token 只放在 Upgrade 请求的 `Authorization: Bearer <token>` 头中，不放进 URL 查询参数，避免被代理或访问日志记录。
-2. token 无效时，服务端返回 HTTP `401`；token 已被吊销或禁用时返回 `403`。两种情况都不升级为 WebSocket。
-3. 升级成功后，客户端必须在 10 秒内发送 `hello`，否则服务端以 `4001` 关闭连接。
-4. 服务端收到 `hello.last_seq` 之前的全部 `op`（首次接入时为快照，见 3.3 节）后才下发 `sync`；收到 `sync_result` 之前不得下发修改类 `cmd`。
-5. 同一 token 可以同时有多个连接。同一 `client_ip` 已有在线连接时：新连接的 `machine_id` 相同（通常是网络切换后重连，旧连接还没超时），服务端以 `4003` 关闭旧连接；`machine_id` 不同，服务端以 `4010` 关闭新连接，旧连接不受影响。
-6. 客户端不在日志中输出 token。
+已批准的 MAC 跳过 `pending`，服务端收到 `hello` 后直接回复 `welcome`。
+
+1. 升级成功后，客户端必须在 10 秒内发送 `hello`，否则服务端以 `4001` 关闭连接。
+2. `pending` 期间客户端只收发心跳，不发送 `op`、各类 report 和 `ssh_events`；本地操作和 SSH 事件照常落盘，批准后补传。服务端收到 `hello` 以外的业务消息时回复 `error`（`code: not_approved`）并忽略该消息。
+3. 管理员批准后，服务端在同一连接上发送 `welcome`，`reply_to` 为原 `hello` 的 `id`。管理员拒绝时，服务端发送 `error`（`code: rejected`）后以 `4011` 关闭。
+4. 服务端收到 `hello.last_seq` 之前的全部 `op`（首次接入时为快照，见 3.4 节）后才下发 `sync`；收到 `sync_result` 之前不得下发修改类 `cmd`。
+5. 同一 MAC 已有在线连接（包括 `pending` 连接）时，新连接取代旧连接，服务端以 `4003` 关闭旧连接。这通常发生在网络切换后重连、旧连接还没超时的时候。
+6. 会话期间管理员撤销批准或删除该客户端，服务端以 `4004` 关闭连接。客户端重连后重新进入 `pending`。
+7. 同一 MAC 上报的 `machine_id` 或 `hostname` 与记录不同时，服务端照常处理，但在后台标记“身份变化”，提示管理员核对，见第 9 节。
 
 ### 3.1 `hello`
 
@@ -138,6 +156,7 @@ token 由服务端生成，是客户端连接服务端的唯一凭据。管理�
     "protocol": 1,
     "agent_version": "0.3.0",
     "hostname": "web-01",
+    "mac": "00:16:3e:01:02:03",
     "client_ip": "10.0.0.5",
     "interfaces": [
       { "name": "eth0", "mac": "00:16:3e:01:02:03", "ipv4": ["10.0.0.5/24"] },
@@ -148,11 +167,14 @@ token 由服务端生成，是客户端连接服务端的唯一凭据。管理�
     "kernel": "6.12.113+deb13-amd64",
     "revision": 41,
     "last_seq": 128,
+    "ssh_last_seq": 2051,
     "capabilities": {
       "sampling": true,
       "nflog_group": 3,
       "conntrack": true,
-      "rule_hits": true
+      "rule_hits": true,
+      "procs_report": true,
+      "ssh_audit": true
     },
     "protected_ports": [22]
   }
@@ -162,14 +184,19 @@ token 由服务端生成，是客户端连接服务端的唯一凭据。管理�
 | 字段                    | 说明                                                         |
 | ----------------------- | ------------------------------------------------------------ |
 | `protocol`              | 客户端实现的协议版本                                         |
-| `client_ip`             | 必填。当前 WebSocket 连接的 TCP 本机地址（`getsockname`），即能连到服务端的网卡 IP。服务端用它唯一标识客户端 |
+| `hostname`              | 必填。本机主机名，用于展示和审计                             |
+| `mac`                   | 必填。`client_ip` 所在网卡的 MAC 地址，小写、冒号分隔。服务端用它唯一标识客户端 |
+| `client_ip`             | 必填。当前 WebSocket 连接的 TCP 本机地址（`getsockname`），即能连到服务端的网卡 IP。用于展示和审计 |
 | `interfaces`            | 可选。本机全部网卡（不含回环），仅供展示。变化时发送 `interfaces_changed` 事件 |
-| `machine_id`            | `/etc/machine-id`，用于判断同一 `client_ip` 是否换了机器     |
+| `machine_id`            | `/etc/machine-id`，用于审计。同一 MAC 的 `machine_id` 变化时服务端标记“身份变化” |
 | `boot_id`               | `/proc/sys/kernel/random/boot_id`，变化表示主机重启过，统计计数器从 0 开始 |
 | `revision`              | 客户端最后一次应用的服务端策略修订号；从未同步过为 `0`       |
 | `last_seq`              | 本地操作日志中最大的序号；没有过本地操作为 `0`，见第 6 节    |
 | `capabilities.sampling` | NFLOG 采样是否可用；不可用时附带 `sampling_unavailable` 字符串说明原因 |
 | `capabilities.rule_hits` | 是否支持在 `stats_report` 中上报白名单规则命中，见 7.2 节  |
+| `capabilities.procs_report` | 是否主动发送 `procs_report`，见 7.4 节                  |
+| `ssh_last_seq`          | 本地 SSH 事件日志中最大的序号；没有过事件为 `0`，见 7.5 节   |
+| `capabilities.ssh_audit` | 能否采集 SSH 登录事件；不能时附带 `ssh_audit_unavailable` 字符串说明原因 |
 | `protected_ports`       | 本地配置的受保护端口，只读                                   |
 
 ### 3.2 `welcome`
@@ -184,6 +211,7 @@ token 由服务端生成，是客户端连接服务端的唯一凭据。管理�
     "protocol": 1,
     "client_id": "agt_7Hk2...",
     "acked_seq": 125,
+    "ssh_acked_seq": 2040,
     "stats_interval_secs": 60,
     "snapshot_required": false
   }
@@ -192,15 +220,37 @@ token 由服务端生成，是客户端连接服务端的唯一凭据。管理�
 
 `acked_seq` 是服务端已记录的该客户端最大操作序号，客户端随后补传 `seq` 大于它的操作。
 
-`snapshot_required` 为 `true` 时表示服务端没有该客户端的策略，见 3.3 节。省略等同于 `false`。
+`ssh_acked_seq` 是服务端已保存的该客户端最大 SSH 事件序号，客户端随后补传 `seq` 大于它的事件，见 7.5 节。
+
+`snapshot_required` 为 `true` 时表示服务端没有该客户端的策略，见 3.4 节。省略等同于 `false`。
 
 服务端不支持客户端的 `protocol` 时，发送 `error`（`code: unsupported_protocol`，`data.supported: [1]`）后以 `4008` 关闭。
 
 客户端用 `welcome.ts` 估算与服务端的时钟偏差，偏差超过 30 秒时记录警告。名单过期时间使用绝对时间，时钟偏差会导致提前或推迟过期。
 
-### 3.3 首次接入
+### 3.3 `pending`
 
-服务端没有该 `client_ip` 的记录时，直接下发 `sync` 会清空客户端现有规则。此时：
+服务端收到未批准 MAC 的 `hello` 时回复 `pending`：
+
+```json
+{
+  "type": "pending",
+  "id": "p-1",
+  "reply_to": "h-1",
+  "ts": "2026-12-09T08:00:00Z",
+  "data": {
+    "client_id": "agt_7Hk2...",
+    "status": "pending",
+    "message": "waiting for administrator approval"
+  }
+}
+```
+
+客户端收到 `pending` 后在日志中提示“等待管理员审批”，保持连接并继续心跳，直到收到 `welcome` 或连接被关闭。`pending` 不是错误，客户端不重连。连接断开后客户端按第 4 节重连，重新发送 `hello`。
+
+### 3.4 首次接入
+
+该 MAC 首次被批准、服务端还没有它的策略时，直接下发 `sync` 会清空客户端现有规则。此时：
 
 1. `welcome` 带 `snapshot_required: true`，`acked_seq` 等于 `hello.last_seq`，客户端不补传之前的操作。
 2. 客户端在操作日志中追加一条 `source: "snapshot"` 的操作（`seq = last_seq + 1`），内容是当前完整本地策略，并立即发送。
@@ -226,10 +276,12 @@ loop:
 | 参数         | 值                                    |
 | ------------ | ------------------------------------- |
 | `base`       | 1 秒                                  |
-| `cap`        | 60 秒；HTTP `401` / `403` 时为 300 秒 |
+| `cap`        | 60 秒；关闭码 `4011` 时为 300 秒      |
 | 计数清零条件 | 会话建立后连接保持 60 秒以上          |
 
 计数只在连接稳定一段时间后才清零，防止服务端“接受后立刻断开”时客户端退化为每秒重连。
+
+`pending` 期间连接保持不断，不触发重连；它不算会话建立，不清零计数。
 
 服务端关闭连接时可以在 `error` 消息中带 `retry_after_secs`（如服务端维护），客户端本次等待时间取 `max(retry_after_secs, delay)`。
 
@@ -257,13 +309,13 @@ loop:
 | `1001`          | 服务端 | 服务端重启或下线                                | 退避重连                                |
 | `1003` / `1009` | 双方   | 帧类型不支持 / 帧过大                           | 退避重连                                |
 | `4001`          | 服务端 | 未在 10 秒内发送 `hello`，或 `hello` 不合法     | 退避重连                                |
-| `4003`          | 服务端 | 同一 `client_ip`、同一 `machine_id` 的新连接取代了本连接 | 退避重连                       |
-| `4004`          | 服务端 | token 在会话期间被吊销                          | 退避重连，`cap` 为 300 秒               |
+| `4003`          | 服务端 | 同一 MAC 的新连接取代了本连接                   | 退避重连                                |
+| `4004`          | 服务端 | 会话期间管理员撤销了批准或删除了该客户端        | 退避重连，重连后进入 `pending`          |
 | `4008`          | 服务端 | 协议版本不支持                                  | 退避重连，`cap` 为 300 秒，日志提示升级 |
 | `4009`          | 双方   | 心跳超时                                        | 退避重连                                |
-| `4010`          | 服务端 | 该 `client_ip` 已被另一台机器（`machine_id` 不同）占用 | 退避重连，`cap` 为 300 秒，日志提示 IP 冲突 |
+| `4011`          | 服务端 | 该 MAC 已被管理员拒绝                           | 退避重连，`cap` 为 300 秒，日志提示已拒绝 |
 
-客户端不会因为任何关闭码永久停止重连。token 恢复或服务端升级后，客户端无需重启即可自动恢复。
+客户端不会因为任何关闭码永久停止重连。管理员重新批准或服务端升级后，客户端无需重启即可自动恢复。
 
 ## 5. 策略同步
 
@@ -373,7 +425,7 @@ pgctl 的修改类命令和 `pgctl reload` 执行成功后，立即在本地生�
 - **未连接**：只写日志，重连后按 `seq` 顺序补传 `seq > welcome.acked_seq` 的操作。
 - 收到 `op_ack` 后，删除 `seq <= acked_seq` 的日志条目。
 - 日志超过 10000 条时，客户端把整个日志替换为一条 `source: "snapshot"` 的操作，内容是当前完整策略，避免日志无限增长。
-- 服务端在 `welcome` 中要求快照时，也追加一条 `snapshot` 操作，见 3.3 节。
+- 服务端在 `welcome` 中要求快照时，也追加一条 `snapshot` 操作，见 3.4 节。
 
 ### 6.3 `op`
 
@@ -485,7 +537,7 @@ pgctl 的修改类命令和 `pgctl reload` 执行成功后，立即在本地生�
 | `mode`                    | 当前生效的模式（已应用 `default_mode` 和 `protected_ports`） |
 | `configured`              | 策略中是否显式配置了该端口                                   |
 | `whitelist` / `blacklist` | 名单条目数；完整名单用 `config_get` 查询                     |
-| （无进程信息）            | `ports_report` 不含监听进程，需要时用 `procs` 指令查询，见 8.5 节 |
+| （无进程信息）            | `ports_report` 不含监听进程。进程信息由 `procs_report` 单独上报（见 7.4 节），也可用 `procs` 指令即时查询（见 8.5 节） |
 | `sampling`                | 非 `monitor` 端口为 `null`；字段同 `proto.rs` 的 `SampleState` |
 
 ### 7.2 `stats_report`
@@ -527,6 +579,112 @@ pgctl 的修改类命令和 `pgctl reload` 执行成功后，立即在本地生�
 | `interfaces_changed`   | 网卡或地址变化，合并 2 秒内的变化后发送                      | `interfaces`，结构同 `hello.interfaces` |
 
 服务端不回应 `event`。本地策略修改不走 `event`，走 `op`（见第 6 节）。
+
+### 7.4 `procs_report`
+
+监听端口对应进程的全量快照，让服务端能看到每个端口由哪个进程打开。仅在 `hello.capabilities.procs_report` 为 `true` 时发送；不认识该消息的服务端直接忽略，不影响兼容性。
+
+发送时机：
+
+- `sync_result` 之后的第一条 `ports_report` 之后立即发送一次；
+- 监听的 (端口, 协议, pid) 集合变化时，复用 `ports_report` 的 2 秒检查，合并 2 秒内的变化后发送（可与 `ports_report` 同一轮发出）；
+- 每 300 秒兜底发送一次。
+
+```json
+{
+  "type": "procs_report",
+  "id": "q-1",
+  "ts": "2026-12-09T08:00:02Z",
+  "data": {
+    "procs": [
+      {
+        "port": 22, "proto": "tcp", "pid": 812, "ppid": 1,
+        "name": "sshd", "cmdline": "sshd: /usr/sbin/sshd -D [listener] 0 of 10-100 startups",
+        "container": null, "via_proxy": false
+      },
+      {
+        "port": 8080, "proto": "tcp", "pid": 2405, "ppid": 2380,
+        "name": "nginx", "cmdline": "nginx: master process nginx -g daemon off;",
+        "container": "3f2a9c1d0b7e", "via_proxy": true
+      }
+    ],
+    "truncated": false
+  }
+}
+```
+
+| 字段        | 说明                                                         |
+| ----------- | ------------------------------------------------------------ |
+| `procs`     | 全部监听端口（即 `ports_report` 中 `open` 为 `true` 的端口）的进程行。行结构、排序、去重和长度限制同 8.5 节的 `ProcRow` |
+| `truncated` | 行数超过上限被截断时为 `true`                                |
+
+- 每次最多 1024 行，超出时按 8.5 节的顺序保留前 1024 行并设 `truncated: true`。服务端丢弃超过 1024 行的报告。
+- 没有找到进程的监听端口不出现在 `procs` 中。
+- 服务端只在内存中保存最后一次报告，与 `ports_report` 相同，断线后清除。
+- `pgctl list` 增加 `PROCESS` 列，显示同一数据：每个进程为 `name(pid)`，容器进程追加 `[<container>]`，多个进程以逗号连接。
+
+### 7.5 SSH 登录审计
+
+客户端采集本机 sshd 的登录结果（成功和失败），上报服务端。服务端按客户端（MAC）保存，供管理员在后台按机器查看 SSH 登录日志列表。仅在 `hello.capabilities.ssh_audit` 为 `true` 时发送。
+
+采集与落盘：
+
+- 来源：journald（`_COMM=sshd`）；没有 journald 时读 `/var/log/auth.log` 或 `/var/log/secure`。解析 `Accepted <method> for <user> from <ip> port <port>`、`Failed <method> for [invalid user] <user> from ...`、`Invalid user <user> from ...` 等行。
+- 客户端记录读取位置（journald cursor 或文件 inode + 偏移），重启后从上次位置继续，不重复采集。
+- 事件追加到 `/var/lib/portguard/sshlog.jsonl`，每行一条。`seq` 从 1 开始严格递增，重启后不复用，与操作日志的 `seq`（第 6 节）相互独立。
+- 本地最多保留 100000 条未确认事件，超出时丢弃最旧的条目，丢弃数累加到下一批的 `dropped`。
+
+发送：
+
+- 事件产生后 1 秒内合并发送，每批最多 500 条，按 `seq` 升序。
+- 会话建立后，客户端在 `welcome` 之后补传 `seq > welcome.ssh_acked_seq` 的事件，可与 `op` 补传交错，两者互不依赖。
+- `pending` 期间只落盘，不发送。
+
+```json
+{
+  "type": "ssh_events",
+  "id": "e-1",
+  "ts": "2026-12-09T08:00:03Z",
+  "data": {
+    "dropped": 0,
+    "events": [
+      {
+        "seq": 2041, "at": "2026-12-09T07:58:10Z", "result": "success",
+        "user": "deploy", "src_ip": "10.0.0.20", "src_port": 51234,
+        "method": "publickey", "key_fingerprint": "SHA256:3x9k...", "sshd_pid": 30211
+      },
+      {
+        "seq": 2042, "at": "2026-12-09T07:59:01Z", "result": "failure",
+        "user": "admin", "src_ip": "203.0.113.7", "src_port": 40022,
+        "method": "password", "reason": "invalid_user", "sshd_pid": 30240
+      }
+    ]
+  }
+}
+```
+
+| 字段              | 说明                                                         |
+| ----------------- | ------------------------------------------------------------ |
+| `dropped`         | 自上一批以来因本地超限丢弃的事件数                           |
+| `seq`             | 事件序号                                                     |
+| `at`              | sshd 日志中的事件时间（RFC 3339 UTC）                        |
+| `result`          | `success` 或 `failure`                                       |
+| `user`            | 登录用户名，最长 64 字节，超出截断                           |
+| `src_ip` / `src_port` | 来源地址和端口                                           |
+| `method`          | `password` / `publickey` / `keyboard-interactive` / `gssapi-with-mic` / `none`；无法识别时为 `unknown` |
+| `key_fingerprint` | 仅 `publickey` 成功时出现                                    |
+| `reason`          | 仅失败时出现：`invalid_user` / `bad_password` / `bad_key` / `other` |
+| `sshd_pid`        | 处理该连接的 sshd 进程号                                     |
+
+服务端保存后回复 `ssh_ack`：
+
+```json
+{ "type": "ssh_ack", "id": "k-1", "reply_to": "e-1", "ts": "2026-12-09T08:00:03Z", "data": { "acked_seq": 2042 } }
+```
+
+- 客户端删除 `seq <= acked_seq` 的本地条目。
+- 服务端按 `(client_id, seq)` 去重，收到重复补传时直接再次确认。
+- 服务端持久化全部事件，保留时长由服务端配置决定。
 
 ## 8. 服务端指令
 
@@ -609,7 +767,7 @@ pgctl 的修改类命令和 `pgctl reload` 执行成功后，立即在本地生�
 
 | `cmd`    | 原因                                                         |
 | -------- | ------------------------------------------------------------ |
-| `whoami` | 远程调用方的身份由 token 确定，没有本地 uid                  |
+| `whoami` | 远程调用方的身份由 MAC 确定，没有本地 uid                  |
 | `reload` | 远程会话期间策略以服务端为准；需要整体刷新时，服务端直接发 `sync` |
 
 收到这两条指令时，客户端返回 `unknown_command`。
@@ -675,7 +833,7 @@ pgctl 的修改类命令和 `pgctl reload` 执行成功后，立即在本地生�
 
 服务端用 `procs` 查询监听端口对应的进程名、命令行和容器，与 `pgctl procs [PORT]` 相同。它是查询类指令，不带 `revision`，“未同步”状态下也可执行。
 
-客户端只在收到指令时扫描 `/proc`，不在 2 秒轮询中采集，也不主动上报。
+`procs` 返回即时扫描结果，适合刷新单个端口。支持 `capabilities.procs_report` 的客户端另外会周期性主动上报全部监听端口的进程，见 7.4 节；两者的行结构相同，本节是 `ProcRow` 的唯一定义。
 
 请求：
 
@@ -740,8 +898,11 @@ pgctl 的修改类命令和 `pgctl reload` 执行成功后，立即在本地生�
 
 ## 9. 安全约定
 
-- token 视为密码：服务端只保存其哈希；客户端配置文件权限应为 `0600`（见 1.1 节）。
-- 服务端吊销 token 后，应立即以 `4004` 关闭该 token 的在线连接。
+- MAC 地址可以被伪造，管理员审批是唯一的访问控制。管理员批准前应核对 `hostname`、`client_ip`、`machine_id` 与预期一致。
+- 建议 `/ws` 只对内网开放，或通过 TLS 加网络层访问控制保护，减少伪造 MAC 接入的机会。
+- 同一 MAC 上报的 `machine_id` 或 `hostname` 发生变化时，服务端在后台标记“身份变化”，提示可能被冒充。
+- 管理员撤销批准或删除客户端后，服务端应立即以 `4004` 关闭该 MAC 的在线连接。
+- 服务端校验 `ssh_events` 的字段：`user` 最长 64 字节，`key_fingerprint` 最长 128 字节，IP 和端口格式合法，每批最多 500 条；不合法的事件丢弃并记录日志，其余照常保存和确认。
 - 远程指令不能绕过本地安全约束：`protected_ports` 只能在本地修改，受保护端口不能设为 `deny`；网关 MAC 永远不能加入名单；`force` 只能跳过 pgctl 中同样可以用 `--force` 跳过的确认。
 - 客户端校验服务端消息中的所有字段（端口范围、IP/MAC 格式、名单类型、字符串长度）。`comment` 最长 256 字节，单个端口的名单最多 10000 条，超出时返回 `invalid_argument`。
 - 所有远程修改与 pgctl 修改一样写入客户端审计日志，记录 `operator`、`cmd`、`revision` 和修改前后的名单。服务端记录收到的每条 `op`，包括被拒绝的。
@@ -749,12 +910,18 @@ pgctl 的修改类命令和 `pgctl reload` 执行成功后，立即在本地生�
 ## 10. 完整会话示例
 
 ```
-C→S  hello        {protocol:1, client_ip:"10.0.0.5", revision:41, last_seq:125, ...}
-S→C  welcome      {client_id:"agt_7Hk2", acked_seq:125, stats_interval_secs:60}
+C→S  hello        {protocol:1, mac:"00:16:3e:01:02:03", hostname:"web-01",
+                   client_ip:"10.0.0.5", revision:41, last_seq:125, ssh_last_seq:2040, ...}
+S→C  pending      {client_id:"agt_7Hk2", status:"pending"}
+     …… 只收发心跳；管理员在后台核对并批准 ……
+S→C  welcome      {client_id:"agt_7Hk2", acked_seq:125, ssh_acked_seq:2040, stats_interval_secs:60}
 S→C  sync         {revision:42, policy:{...}}
 C→S  sync_result  {ok:true, revision:42}
 C→S  ports_report {revision:42, ports:[...]}
+C→S  procs_report {procs:[...], truncated:false}
 C→S  stats_report {stats:[...]}
+C→S  ssh_events   {dropped:0, events:[{seq:2041, result:"success", ...}, {seq:2042, result:"failure", ...}]}
+S→C  ssh_ack      {acked_seq:2042}
 S→C  cmd          {cmd:"set_mode", revision:43,
                    args:{port:8080, mode:"deny", force:false, keep_established:false}}
 C→S  cmd_result   {ok:false, revision:42, error:{code:"need_force", message:"..."}}
@@ -765,8 +932,10 @@ S→C  cmd          {cmd:"samples", args:{port:9000, limit:500}}
 C→S  cmd_result   {ok:true, result:{type:"samples", total:1287, samples:[...]}}
      …… 网络中断；本地执行 pgctl，记为操作 126、127 ……
      …… 客户端 1s、2s、4s …… 后重连 ……
-C→S  hello        {revision:43, last_seq:127, ...}
-S→C  welcome      {acked_seq:125, ...}
+C→S  hello        {revision:43, last_seq:127, ssh_last_seq:2045, ...}
+S→C  welcome      {acked_seq:125, ssh_acked_seq:2042, ...}   # 已批准，直接 welcome
+C→S  ssh_events   {events:[{seq:2043, ...}, {seq:2044, ...}, {seq:2045, ...}]}
+S→C  ssh_ack      {acked_seq:2045}
 C→S  op           {seq:126, base_revision:43, source:"pgctl", request:{...}}
 C→S  op           {seq:127, base_revision:43, source:"pgctl", request:{...}}
 S→C  op_ack       {acked_seq:127, revision:45, results:[...]}

@@ -55,7 +55,7 @@ cargo clippy --all-targets  # 提交前检查
 | `src/ops.rs` | pgctl 命令的校验与执行 |
 | `src/daemon.rs` | tokio 主循环、Unix socket、轮询、信号 |
 | `src/proto.rs` | pgctl ↔ 守护进程 JSON 协议 |
-| `src/remote/` | 远程管理客户端（实现 `protocol.md`） |
+| `src/remote/` | 远程管理客户端（实现 `protocol.md`）；`ssh.rs` 采集 SSH 登录事件 |
 | `src/auth.rs` | `SO_PEERCRED` + NSS 组权限判定 |
 | `src/procfs.rs` / `src/conntrack.rs` / `src/nflog.rs` / `src/samples.rs` | 读取 `/proc`、ctnetlink、NFLOG 采样 |
 | `src/bin/` | `portguard` 与 `pgctl` 入口 |

@@ -5,4 +5,5 @@ pub mod client;
 pub mod link;
 pub mod msg;
 pub mod policy;
+pub mod ssh;
 pub mod store;

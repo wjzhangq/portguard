@@ -184,11 +184,13 @@ CLI 命令：
 pgctl list
 
 # 输出示例：
-# PORT  PROTOCOL  STATE    MODE      RULES
-# 22    tcp       open     allow     1 blacklist
-# 80    tcp       open     monitor   -
-# 3306  tcp       open     deny      3 whitelist
+# PORT  PROTOCOL  STATE    MODE      RULES        PROCESS
+# 22    tcp       open     allow     1 blacklist  sshd(812)
+# 80    tcp       open     monitor   -            nginx(2405)[3f2a9c1d0b7e]
+# 3306  tcp       open     deny      3 whitelist  mysqld(1033)
 ```
+
+`PROCESS` 列显示监听该端口的进程：每个进程为 `name(pid)`，容器进程追加 `[<容器 ID>]`，多个进程以逗号连接，没有找到进程时为 `-`。
 
 ### 4.2 连接统计
 

@@ -1,5 +1,5 @@
 //! Remote client against an in-process mock WebSocket server:
-//! hello -> welcome -> op replay -> cmd before sync -> sync -> cmd checks
+//! hello -> pending -> welcome -> op replay -> cmd before sync -> sync -> cmd checks
 //! -> local op upload -> op_ack -> shutdown.
 
 use anyhow::Result;
@@ -21,17 +21,24 @@ use std::net::Ipv4Addr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::net::{TcpListener, TcpStream};
-use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request as HsReq, Response as HsResp};
+use tokio_tungstenite::tungstenite::handshake::server::{
+    ErrorResponse, Request as HsReq, Response as HsResp,
+};
+use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::WebSocketStream;
-
-const TOKEN: &str = "t0k-secret-123";
 
 struct FakeSys;
 
 impl Sys for FakeSys {
     fn listening(&self) -> BTreeMap<u16, Protos> {
-        BTreeMap::from([(80, Protos { tcp: true, udp: false })])
+        BTreeMap::from([(
+            80,
+            Protos {
+                tcp: true,
+                udp: false,
+            },
+        )])
     }
     fn conns(&self) -> Result<Vec<Conn>> {
         Ok(vec![])
@@ -82,28 +89,34 @@ async fn next(ws: &mut Ws, kind: &str) -> Value {
 async fn send(ws: &mut Ws, kind: &str, data: Value) -> String {
     let id = format!("srv-{kind}-{}", rand_id());
     let env = json!({"type": kind, "id": id, "ts": chrono::Utc::now(), "data": data});
-    ws.send(Message::Text(env.to_string().into())).await.unwrap();
+    ws.send(Message::Text(env.to_string().into()))
+        .await
+        .unwrap();
     id
 }
 
 fn rand_id() -> u128 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos()
 }
 
 async fn cmd(ws: &mut Ws, cmd: &str, revision: Option<u64>, args: Value) -> Value {
-    let id = send(ws, "cmd", json!({"cmd": cmd, "revision": revision, "operator": "alice", "args": args})).await;
+    let id = send(
+        ws,
+        "cmd",
+        json!({"cmd": cmd, "revision": revision, "operator": "alice", "args": args}),
+    )
+    .await;
     let r = next(ws, "cmd_result").await;
     assert_eq!(r["reply_to"], id.as_str());
     r["data"].clone()
 }
 
-fn check_auth(req: &HsReq, resp: HsResp) -> Result<HsResp, ErrorResponse> {
-    let auth = req.headers().get("authorization").and_then(|v| v.to_str().ok());
-    if auth != Some(format!("Bearer {TOKEN}").as_str()) {
-        let mut e = ErrorResponse::new(Some("unauthorized".into()));
-        *e.status_mut() = 401.try_into().unwrap();
-        return Err(e);
-    }
+/// The client sends no credentials (protocol.md 3).
+fn no_auth(req: &HsReq, resp: HsResp) -> Result<HsResp, ErrorResponse> {
+    assert!(req.headers().get("authorization").is_none());
     Ok(resp)
 }
 
@@ -114,7 +127,10 @@ fn leftover_op() -> Op {
         source: "pgctl".into(),
         user: Some("root".into()),
         base_revision: 0,
-        request: Some(Request::SetMacOnly { port: 3306, on: true }),
+        request: Some(Request::SetMacOnly {
+            port: 3306,
+            on: true,
+        }),
         expires_at: None,
         policy: None,
     }
@@ -135,7 +151,7 @@ type TestCore = Arc<Mutex<Core<MemoryBackend, FakeSys>>>;
 fn setup(dir: &std::path::Path, addr: std::net::SocketAddr) -> TestCore {
     let path = dir.join("config.yaml");
     let cfg = format!(
-        "default_mode: monitor\nserver:\n  url: ws://{addr}/ws\n  token: {TOKEN}\nports:\n  3306:\n    mode: deny\n    whitelist: [{{ ip: 10.0.0.1 }}]\n"
+        "default_mode: monitor\nserver:\n  url: ws://{addr}/ws\nports:\n  3306:\n    mode: deny\n    whitelist: [{{ ip: 10.0.0.1 }}]\n"
     );
     std::fs::write(&path, cfg).unwrap();
     let mut s = Store::open(dir.join("state")).unwrap();
@@ -155,30 +171,62 @@ async fn session_end_to_end() {
     let mut remote = Remote::new(core.clone(), dir.path().join("state"));
     remote.sync_server().await;
     let (tcp, _) = listener.accept().await.unwrap();
-    let mut ws = tokio_tungstenite::accept_hdr_async(tcp, check_auth).await.unwrap();
+    let mut ws = tokio_tungstenite::accept_hdr_async(tcp, no_auth)
+        .await
+        .unwrap();
 
     let hello = next(&mut ws, "hello").await;
     assert_eq!(hello["data"]["protocol"], 1);
     assert_eq!(hello["data"]["last_seq"], 1);
     assert_eq!(hello["data"]["revision"], 0);
-    assert!(!hello.to_string().contains(TOKEN));
-    send(&mut ws, "welcome", json!({"protocol": 1, "client_id": "c-1", "acked_seq": 0, "stats_interval_secs": 60})).await;
+    assert_eq!(hello["data"]["ssh_last_seq"], 0);
+    assert_eq!(hello["data"]["capabilities"]["procs_report"], true);
+    assert!(hello["data"]["mac"].is_string(), "{hello}");
+
+    // Pending: the client keeps the connection and sends nothing else.
+    let hello_id = hello["id"].as_str().unwrap().to_string();
+    send(
+        &mut ws,
+        "pending",
+        json!({"client_id": "c-1", "status": "pending"}),
+    )
+    .await;
+    let quiet = tokio::time::timeout(Duration::from_millis(500), ws.next()).await;
+    assert!(quiet.is_err(), "client sent data while pending: {quiet:?}");
+    let welcome = json!({"type": "welcome", "id": "w-1", "reply_to": hello_id, "ts": chrono::Utc::now(),
+        "data": {"protocol": 1, "client_id": "c-1", "acked_seq": 0, "ssh_acked_seq": 0, "stats_interval_secs": 60}});
+    ws.send(Message::Text(welcome.to_string().into()))
+        .await
+        .unwrap();
     let op = next(&mut ws, "op").await;
     assert_eq!(op["data"]["seq"], 1);
     assert_eq!(op["data"]["request"]["cmd"], "set_mac_only");
 
     // Before the first sync only queries are allowed.
-    let r = cmd(&mut ws, "set_mac_only", Some(1), json!({"port": 3306, "on": false})).await;
+    let r = cmd(
+        &mut ws,
+        "set_mac_only",
+        Some(1),
+        json!({"port": 3306, "on": false}),
+    )
+    .await;
     assert_eq!(r["error"]["code"], "not_synced", "{r}");
     let r = cmd(&mut ws, "list", None, json!({})).await;
     assert_eq!(r["ok"], true, "{r}");
 
-    let id = send(&mut ws, "sync", json!({"revision": 5, "keep_established": true, "policy": policy()})).await;
+    let id = send(
+        &mut ws,
+        "sync",
+        json!({"revision": 5, "keep_established": true, "policy": policy()}),
+    )
+    .await;
     let r = next(&mut ws, "sync_result").await;
     assert_eq!(r["reply_to"], id.as_str());
     assert_eq!(r["data"]["ok"], true, "{r}");
     assert_eq!(r["data"]["revision"], 5);
     next(&mut ws, "ports_report").await;
+    let procs = next(&mut ws, "procs_report").await;
+    assert_eq!(procs["data"]["truncated"], false, "{procs}");
     next(&mut ws, "stats_report").await;
     {
         let c = core.lock().unwrap();
@@ -186,7 +234,6 @@ async fn session_end_to_end() {
         assert_eq!(wl.len(), 1);
         assert_eq!(wl[0].ip.unwrap().to_string(), "10.0.0.0/8");
     }
-
 
     // Modifying commands need revision == current + 1.
     let args = json!({"port": 80, "mode": "deny", "force": false, "keep_established": true});
@@ -199,13 +246,21 @@ async fn session_end_to_end() {
     assert_eq!(r["ok"], true, "{r}");
     assert_eq!(r["revision"], 6);
     next(&mut ws, "ports_report").await;
-    assert_eq!(core.lock().unwrap().state.config.ports[&80].mode, Some(Mode::Deny));
+    assert_eq!(
+        core.lock().unwrap().state.config.ports[&80].mode,
+        Some(Mode::Deny)
+    );
 
     // A local pgctl change is uploaded as an op.
     {
         let mut c = core.lock().unwrap();
         let req = Request::SetMacOnly { port: 80, on: true };
-        let caller = Caller { uid: 0, user: "root".into(), level: Level::Admin, remote: false };
+        let caller = Caller {
+            uid: 0,
+            user: "root".into(),
+            level: Level::Admin,
+            remote: false,
+        };
         let resp = c.handle(&caller, req.clone());
         link::record(&remote.link, &c, "root", &req, &resp);
         assert!(resp.ok, "{:?}", resp.error);
@@ -218,10 +273,18 @@ async fn session_end_to_end() {
 
     // op_ack is persisted.
     let results = json!([{"seq": 1, "accepted": true}, {"seq": 2, "accepted": true}]);
-    send(&mut ws, "op_ack", json!({"acked_seq": 2, "revision": 7, "results": results})).await;
+    send(
+        &mut ws,
+        "op_ack",
+        json!({"acked_seq": 2, "revision": 7, "results": results}),
+    )
+    .await;
     let mut acked = 0;
     for _ in 0..50 {
-        acked = Store::open(dir.path().join("state")).unwrap().state.acked_seq;
+        acked = Store::open(dir.path().join("state"))
+            .unwrap()
+            .state
+            .acked_seq;
         if acked == 2 {
             break;
         }
@@ -247,7 +310,7 @@ async fn session_end_to_end() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn wrong_token_is_retried() {
+async fn refused_upgrade_is_retried() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let dir = tempfile::tempdir().unwrap();
     let core = setup(dir.path(), listener.local_addr().unwrap());
@@ -259,13 +322,46 @@ async fn wrong_token_is_retried() {
         Err(e)
     };
     let (tcp, _) = listener.accept().await.unwrap();
-    assert!(tokio_tungstenite::accept_hdr_async(tcp, reject).await.is_err());
+    assert!(tokio_tungstenite::accept_hdr_async(tcp, reject)
+        .await
+        .is_err());
     // The client reconnects after a backoff and the next attempt succeeds.
     let (tcp, _) = tokio::time::timeout(Duration::from_secs(10), listener.accept())
         .await
         .expect("client did not reconnect")
         .unwrap();
-    let mut ws = tokio_tungstenite::accept_hdr_async(tcp, check_auth).await.unwrap();
+    let mut ws = tokio_tungstenite::accept_hdr_async(tcp, no_auth)
+        .await
+        .unwrap();
     next(&mut ws, "hello").await;
+    remote.stop("done").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rejected_logs_and_reconnects_later() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let core = setup(dir.path(), listener.local_addr().unwrap());
+    let mut remote = Remote::new(core.clone(), dir.path().join("state"));
+    remote.sync_server().await;
+    let (tcp, _) = listener.accept().await.unwrap();
+    let mut ws = tokio_tungstenite::accept_hdr_async(tcp, no_auth)
+        .await
+        .unwrap();
+    next(&mut ws, "hello").await;
+    send(
+        &mut ws,
+        "error",
+        json!({"code": "rejected", "message": "rejected by administrator"}),
+    )
+    .await;
+    let frame = tokio_tungstenite::tungstenite::protocol::CloseFrame {
+        code: CloseCode::from(4011),
+        reason: "rejected".into(),
+    };
+    ws.close(Some(frame)).await.unwrap();
+    // The long backoff (>= 1 s here, up to 300 s) means no immediate retry.
+    let again = tokio::time::timeout(Duration::from_millis(400), listener.accept()).await;
+    assert!(again.is_err(), "client reconnected immediately after 4011");
     remote.stop("done").await;
 }
