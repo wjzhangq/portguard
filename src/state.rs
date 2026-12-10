@@ -26,6 +26,9 @@ pub struct State<B: Backend> {
     /// The file still holds blacklist entries that were dropped as expired
     /// at load time; the next save removes them.
     pub expired_on_disk: bool,
+    /// Whether any successful `backend.apply` since the last
+    /// [`Self::take_cleared_counters`] reported that kernel counters were zeroed.
+    cleared_counters: bool,
 }
 
 fn has_expired(warnings: &[String]) -> bool {
@@ -93,8 +96,20 @@ impl<B: Backend> State<B> {
             sampling: BTreeMap::new(),
             nflog_group,
             expired_on_disk: has_expired(&loaded.warnings),
+            cleared_counters: false,
         };
         Ok((s, loaded.warnings))
+    }
+
+    /// True if any apply since the previous take reported cleared counters.
+    pub fn take_cleared_counters(&mut self) -> bool {
+        std::mem::take(&mut self.cleared_counters)
+    }
+
+    fn apply_plan(&mut self, plan: &Plan, now: chrono::DateTime<Utc>) -> Result<()> {
+        let outcome = self.backend.apply(plan, now)?;
+        self.cleared_counters |= outcome.counters_cleared;
+        Ok(())
     }
 
     /// Apply a change made by `f`: validate, apply to the kernel, then save.
@@ -108,7 +123,7 @@ impl<B: Backend> State<B> {
         let (new, warnings) = config::parse(&config::to_yaml(&draft)?, now)?;
         let plan = build_plan(&new, &self.listening, self.nflog_group, &self.sampling, now)?;
         let old = self.backend.current().cloned();
-        self.backend.apply(&plan, now)?;
+        self.apply_plan(&plan, now)?;
         match config::save(&self.path, &new, Some(&self.sha256)) {
             Ok(sha) => {
                 self.config = new;
@@ -118,7 +133,7 @@ impl<B: Backend> State<B> {
             }
             Err(e) => {
                 if let Some(old) = old {
-                    if let Err(r) = self.backend.apply(&old, Utc::now()) {
+                    if let Err(r) = self.apply_plan(&old, Utc::now()) {
                         return Err(
                             e.context(format!("rolling back kernel rules also failed: {r:#}"))
                         );
@@ -134,7 +149,7 @@ impl<B: Backend> State<B> {
         let loaded = config::load(&self.path)?;
         let now = Utc::now();
         let plan = build_plan(&loaded.config, &self.listening, self.nflog_group, &self.sampling, now)?;
-        self.backend.apply(&plan, now)?;
+        self.apply_plan(&plan, now)?;
         self.config = loaded.config;
         self.sha256 = loaded.sha256;
         self.expired_on_disk = has_expired(&loaded.warnings);
@@ -150,7 +165,7 @@ impl<B: Backend> State<B> {
         }
         let now = Utc::now();
         let plan = build_plan(&self.config, &ports, self.nflog_group, &self.sampling, now)?;
-        self.backend.apply(&plan, now)?;
+        self.apply_plan(&plan, now)?;
         self.listening = ports;
         Ok(())
     }
@@ -161,7 +176,7 @@ impl<B: Backend> State<B> {
         sampling.insert(port, ctl);
         let now = Utc::now();
         let plan = build_plan(&self.config, &self.listening, self.nflog_group, &sampling, now)?;
-        self.backend.apply(&plan, now)?;
+        self.apply_plan(&plan, now)?;
         self.sampling = sampling;
         Ok(())
     }

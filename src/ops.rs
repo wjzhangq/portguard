@@ -213,19 +213,18 @@ impl<B: Backend, S: Sys> Core<B, S> {
         }
     }
 
-    /// Run a state change; if it changes the table shape (a full replace
-    /// that zeroes counters), fold the counters read just before into the base.
+    /// Run a state change; if any apply zeroes kernel counters (shape
+    /// change or incremental fallback to a full replace), fold the
+    /// counters read just before into the base. Folding happens even when
+    /// `f` returns an error, so a failed save after a successful apply
+    /// still keeps `pgctl stats` continuous.
     fn guarded<T>(&mut self, f: impl FnOnce(&mut State<B>) -> Result<T>) -> Result<T> {
         let before = self.state.backend.current().cloned();
         let snap = self.sys.counters().ok();
-        let r = f(&mut self.state)?;
-        if let (Some(old), Some(snap)) = (before, snap) {
-            let changed = self
-                .state
-                .backend
-                .current()
-                .map_or(true, |new| !new.same_shape(&old));
-            if changed {
+        let _ = self.state.take_cleared_counters();
+        let r = f(&mut self.state);
+        if self.state.take_cleared_counters() {
+            if let (Some(old), Some(snap)) = (before, snap) {
                 for (port, c) in snap {
                     let Some(pp) = old.ports.get(&port) else {
                         continue;
@@ -236,7 +235,7 @@ impl<B: Backend, S: Sys> Core<B, S> {
                 }
             }
         }
-        Ok(r)
+        r
     }
 
     /// Periodic work (every 2 s): open ports, expired blacklist entries,

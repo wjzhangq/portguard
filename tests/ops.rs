@@ -280,6 +280,33 @@ fn sampling_and_stats() {
 }
 
 #[test]
+fn stats_survive_same_shape_full_replace() {
+    // Incremental apply can fall back to a full table replace without
+    // changing Plan shape; Backend must report counters_cleared so stats fold.
+    let (_d, mut c) = setup(FakeSys::default());
+    c.sys
+        .counters
+        .borrow_mut()
+        .insert(3306, ChainCounters { hit: 5, miss: 1 });
+    c.state.backend.force_full_replace = true;
+    assert!(add(&mut c, 3306, ListKind::Whitelist, ip("10.0.0.2"), false).ok);
+    assert!(!c.state.backend.force_full_replace);
+    c.sys
+        .counters
+        .borrow_mut()
+        .insert(3306, ChainCounters { hit: 0, miss: 0 });
+    let r = c.handle(&admin(), Request::Stats { port: Some(3306) });
+    let Some(Data::Stats { stats }) = r.data else {
+        panic!("{r:?}")
+    };
+    // deny mode: hit=allowed, miss=dropped
+    assert_eq!(
+        (stats[0].allowed, stats[0].dropped, stats[0].blacklisted),
+        (5, 1, 0)
+    );
+}
+
+#[test]
 fn list_and_config_get() {
     let (_d, mut c) = setup(FakeSys::default());
     let r = c.handle(&admin(), Request::List);
