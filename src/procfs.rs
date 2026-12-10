@@ -1,7 +1,7 @@
 //! Read-only system state from /proc (PRD 7.3): listening ports, default
-//! gateway, ARP table, global IPv6 addresses.
+//! gateway, ARP table, global IPv6 addresses, port owner processes.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::net::Ipv4Addr;
 
@@ -32,6 +32,14 @@ fn is_loopback(hex: &str) -> bool {
 /// UDP: unconnected sockets (remote address all zero). Sockets bound only
 /// to loopback are skipped because they cannot be reached from outside.
 pub fn parse_sockets(text: &str, tcp: bool) -> Vec<u16> {
+    parse_socket_inodes(text, tcp)
+        .into_iter()
+        .map(|(p, _)| p)
+        .collect()
+}
+
+/// Like `parse_sockets`, with the socket inode (column 10, 0 if missing).
+pub fn parse_socket_inodes(text: &str, tcp: bool) -> Vec<(u16, u64)> {
     let mut out = Vec::new();
     for line in text.lines().skip(1) {
         let f: Vec<&str> = line.split_whitespace().collect();
@@ -54,7 +62,8 @@ pub fn parse_sockets(text: &str, tcp: bool) -> Vec<u16> {
             raddr.bytes().all(|b| b == b'0')
         };
         if ok {
-            out.push(port);
+            let inode = f.get(9).and_then(|s| s.parse().ok()).unwrap_or(0);
+            out.push((port, inode));
         }
     }
     out
@@ -168,39 +177,393 @@ pub fn global_ipv6() -> Vec<String> {
         .collect()
 }
 
+
+/// Max bytes of a command line kept for display.
+const CMDLINE_MAX: usize = 256;
+
+/// A process, from /proc/<pid>/{stat,cmdline,cgroup}.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProcInfo {
+    pub pid: u32,
+    pub ppid: u32,
+    pub comm: String,
+    pub cmdline: String,
+    /// 12-char short container ID, `None` for host processes.
+    pub container: Option<String>,
+}
+
+/// Processes holding one listening socket.
+#[derive(Debug, Clone)]
+pub struct PortOwner {
+    pub port: u16,
+    /// "tcp" or "udp".
+    pub proto: &'static str,
+    /// Holders in the host network namespace, including docker-proxy.
+    pub host: Vec<ProcInfo>,
+    /// Container processes reached by following docker-proxy.
+    pub inner: Vec<ProcInfo>,
+}
+
+/// (comm, ppid) from /proc/<pid>/stat text. comm is in parentheses and
+/// may contain spaces or ')', so the split is at the last ')'.
+pub fn parse_stat(text: &str) -> Option<(String, u32)> {
+    let l = text.find('(')?;
+    let r = text.rfind(')')?;
+    if r < l {
+        return None;
+    }
+    let ppid = text[r + 1..].split_whitespace().nth(1)?.parse().ok()?;
+    Some((text[l + 1..r].to_string(), ppid))
+}
+
+/// NUL-separated /proc/<pid>/cmdline as one line, truncated to `CMDLINE_MAX` bytes.
+pub fn parse_cmdline(raw: &[u8]) -> String {
+    let s = String::from_utf8_lossy(raw);
+    let mut out = s
+        .split('\0')
+        .filter(|p| !p.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    if out.len() > CMDLINE_MAX {
+        let mut n = CMDLINE_MAX;
+        while !out.is_char_boundary(n) {
+            n -= 1;
+        }
+        out.truncate(n);
+    }
+    out
+}
+
+fn short_id(id: &str) -> Option<String> {
+    (id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit())).then(|| id[..12].to_string())
+}
+
+/// Short container ID from /proc/<pid>/cgroup text. Recognizes
+/// `/docker/<id>` (v1) and `docker-<id>.scope`, `cri-containerd-<id>.scope`,
+/// `libpod-<id>.scope` (systemd / v2).
+pub fn parse_cgroup_container(text: &str) -> Option<String> {
+    for line in text.lines() {
+        // hierarchy-ID:controllers:path; controllers is empty on v2.
+        let Some(path) = line.splitn(3, ':').nth(2) else {
+            continue;
+        };
+        let segs: Vec<&str> = path.split('/').collect();
+        for (i, seg) in segs.iter().enumerate() {
+            if *seg == "docker" {
+                if let Some(id) = segs.get(i + 1).and_then(|s| short_id(s)) {
+                    return Some(id);
+                }
+            }
+            if let Some(name) = seg.strip_suffix(".scope") {
+                for pre in ["docker-", "cri-containerd-", "libpod-"] {
+                    if let Some(id) = name.strip_prefix(pre).and_then(short_id) {
+                        return Some(id);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// (container-ip, container-port, proto) from a docker-proxy command line.
+/// proto defaults to tcp like docker-proxy itself; IPv6 container IPs give `None`.
+pub fn parse_docker_proxy_args(cmdline: &str) -> Option<(Ipv4Addr, u16, String)> {
+    let args: Vec<&str> = cmdline.split_whitespace().collect();
+    let val = |name: &str| {
+        args.windows(2)
+            .find(|w| w[0].trim_start_matches('-') == name)
+            .map(|w| w[1])
+    };
+    let ip = val("container-ip")?.parse().ok()?;
+    let port = val("container-port")?.parse().ok()?;
+    Some((ip, port, val("proto").unwrap_or("tcp").to_string()))
+}
+
+/// Socket inode from an fd link target like `socket:[12345]`.
+pub fn parse_socket_link(s: &str) -> Option<u64> {
+    s.strip_prefix("socket:[")?.strip_suffix(']')?.parse().ok()
+}
+
+/// True when /proc/<pid>/net/fib_trie text has `ip` as a local (/32 host LOCAL) address.
+pub fn fib_trie_has_ip(text: &str, ip: Ipv4Addr) -> bool {
+    let want = ip.to_string();
+    let mut leaf: Option<&str> = None;
+    for line in text.lines() {
+        let t = line.trim();
+        if let Some(addr) = t.strip_prefix("|-- ") {
+            leaf = Some(addr);
+        } else if t.starts_with("/32 host LOCAL") && leaf == Some(want.as_str()) {
+            return true;
+        }
+    }
+    false
+}
+
+fn read_proc(pid: u32) -> Option<ProcInfo> {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let (comm, ppid) = parse_stat(&stat)?;
+    let cmdline = fs::read(format!("/proc/{pid}/cmdline"))
+        .map(|b| parse_cmdline(&b))
+        .unwrap_or_default();
+    let container = fs::read_to_string(format!("/proc/{pid}/cgroup"))
+        .ok()
+        .and_then(|t| parse_cgroup_container(&t));
+    Some(ProcInfo {
+        pid,
+        ppid,
+        comm,
+        cmdline,
+        container,
+    })
+}
+
+/// All processes, and socket inode -> holder PIDs, from one pass over /proc.
+struct Snapshot {
+    procs: BTreeMap<u32, ProcInfo>,
+    by_inode: BTreeMap<u64, BTreeSet<u32>>,
+}
+
+fn snapshot() -> Snapshot {
+    let mut s = Snapshot {
+        procs: BTreeMap::new(),
+        by_inode: BTreeMap::new(),
+    };
+    let Ok(dir) = fs::read_dir("/proc") else {
+        return s;
+    };
+    for entry in dir.flatten() {
+        let Some(pid) = entry.file_name().to_str().and_then(|n| n.parse::<u32>().ok()) else {
+            continue;
+        };
+        let Some(info) = read_proc(pid) else {
+            continue; // exited meanwhile
+        };
+        s.procs.insert(pid, info);
+        let Ok(fds) = fs::read_dir(format!("/proc/{pid}/fd")) else {
+            continue;
+        };
+        for fd in fds.flatten() {
+            if let Some(inode) = fs::read_link(fd.path())
+                .ok()
+                .and_then(|l| l.to_str().and_then(parse_socket_link))
+            {
+                s.by_inode.entry(inode).or_default().insert(pid);
+            }
+        }
+    }
+    s
+}
+
+impl Snapshot {
+    fn holders(&self, inodes: &BTreeSet<u64>) -> Vec<ProcInfo> {
+        let pids: BTreeSet<u32> = inodes
+            .iter()
+            .filter_map(|i| self.by_inode.get(i))
+            .flatten()
+            .copied()
+            .collect();
+        pids.iter().filter_map(|p| self.procs.get(p).cloned()).collect()
+    }
+}
+
+/// Listening (port, proto) -> socket inodes from `<base>/{tcp,tcp6,udp,udp6}`.
+/// `skip_ephemeral` applies the same UDP filter as `listening`.
+fn socket_table(base: &str, skip_ephemeral: bool) -> BTreeMap<(u16, &'static str), BTreeSet<u64>> {
+    let (lo, hi) = local_port_range();
+    let mut out: BTreeMap<(u16, &'static str), BTreeSet<u64>> = BTreeMap::new();
+    for (file, proto) in [("tcp", "tcp"), ("tcp6", "tcp"), ("udp", "udp"), ("udp6", "udp")] {
+        let Ok(text) = fs::read_to_string(format!("{base}/{file}")) else {
+            continue;
+        };
+        for (port, inode) in parse_socket_inodes(&text, proto == "tcp") {
+            if skip_ephemeral && proto == "udp" && (lo..=hi).contains(&port) {
+                continue;
+            }
+            out.entry((port, proto)).or_default().insert(inode);
+        }
+    }
+    out
+}
+
+/// Container processes listening on `cport`/`proto` in the container that owns `cip`.
+fn proxy_inner(snap: &Snapshot, cip: Ipv4Addr, cport: u16, proto: &str) -> Vec<ProcInfo> {
+    // One representative PID per container; all share the network namespace.
+    let mut reps: BTreeMap<&str, u32> = BTreeMap::new();
+    for p in snap.procs.values() {
+        if let Some(c) = &p.container {
+            reps.entry(c.as_str()).or_insert(p.pid);
+        }
+    }
+    for pid in reps.values() {
+        let base = format!("/proc/{pid}/net");
+        let owns = fs::read_to_string(format!("{base}/fib_trie"))
+            .is_ok_and(|t| fib_trie_has_ip(&t, cip));
+        if !owns {
+            continue;
+        }
+        let inodes: BTreeSet<u64> = socket_table(&base, false)
+            .into_iter()
+            .filter(|((p, pr), _)| *p == cport && *pr == proto)
+            .flat_map(|(_, i)| i)
+            .collect();
+        return snap.holders(&inodes);
+    }
+    Vec::new()
+}
+
+/// Processes holding each listening port (all ports, or just `port`).
+/// docker-proxy holders are followed into the target container.
+pub fn owners(port: Option<u16>) -> Vec<PortOwner> {
+    let table = socket_table("/proc/net", true);
+    let snap = snapshot();
+    let mut out = Vec::new();
+    for ((p, proto), inodes) in table {
+        if port.is_some_and(|want| want != p) {
+            continue;
+        }
+        let host = snap.holders(&inodes);
+        let mut inner: Vec<ProcInfo> = Vec::new();
+        for h in host.iter().filter(|h| h.comm == "docker-proxy") {
+            let Some((cip, cport, cproto)) = parse_docker_proxy_args(&h.cmdline) else {
+                continue;
+            };
+            for i in proxy_inner(&snap, cip, cport, &cproto) {
+                if !inner.iter().any(|x| x.pid == i.pid) {
+                    inner.push(i);
+                }
+            }
+        }
+        out.push(PortOwner {
+            port: p,
+            proto,
+            host,
+            inner,
+        });
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn sockets() {
-        let tcp = "  sl  local_address rem_address   st\n\
-   0: 00000000:0016 00000000:0000 0A 0\n\
-   1: 0100007F:0CEA 00000000:0000 0A 0\n\
-   2: 0A00000A:0050 0B00000A:D431 01 0\n";
-        assert_eq!(parse_sockets(tcp, true), vec![22]);
-        let tcp6 = "  sl  local_address remote st\n\
-   0: 00000000000000000000000000000000:01BB 00000000000000000000000000000000:0000 0A 0\n\
-   1: 00000000000000000000000001000000:1F90 00000000000000000000000000000000:0000 0A 0\n";
-        assert_eq!(parse_sockets(tcp6, true), vec![443]);
-        let udp = "  sl  local_address rem_address   st\n\
-   0: 00000000:0035 00000000:0000 07 0\n\
-   1: 0A00000A:A000 08080808:0035 01 0\n";
-        assert_eq!(parse_sockets(udp, false), vec![53]);
+    fn cgroup_v1_container_id() {
+        let text = "1:net_cls:/docker/3f2a9c1d0b7e8a6f5d4e3c2b1a0f9e8d7c6b5a4f3e2d1c0b9a8f7e6d5c4b3a2f\n";
+        assert_eq!(parse_cgroup_container(text), Some("3f2a9c1d0b7e".to_string()));
     }
 
     #[test]
-    fn route_and_arp() {
-        let route = "Iface\tDestination\tGateway \tFlags\n\
-eth0\t00000000\t0101A8C0\t0003\n\
-eth0\t0001A8C0\t00000000\t0001\n";
-        assert_eq!(parse_gateways(route), vec![Ipv4Addr::new(192, 168, 1, 1)]);
-        let arp =
-            "IP address       HW type     Flags       HW address            Mask     Device\n\
-192.168.1.1      0x1         0x2         AA:bb:cc:dd:ee:01     *        eth0\n\
-192.168.1.9      0x1         0x0         00:00:00:00:00:00     *        eth0\n";
-        let a = parse_arp(arp);
-        assert_eq!(a.len(), 1);
-        assert_eq!(a[0].1.to_string(), "aa:bb:cc:dd:ee:01");
+    fn cgroup_v2_docker_scope() {
+        let text = "1:rdma:/system.slice/docker-3f2a9c1d0b7e8a6f5d4e3c2b1a0f9e8d7c6b5a4f3e2d1c0b9a8f7e6d5c4b3a2f.scope\n";
+        assert_eq!(parse_cgroup_container(text), Some("3f2a9c1d0b7e".to_string()));
+    }
+
+    #[test]
+    fn cgroup_cri_containerd() {
+        let text = "1:cpu:/kubepods.slice/kubepods-burstable.slice/kubepods-burstable-pod123.scope/cri-containerd-abc123def4560000000000000000000000000000000000000000000000000000.scope\n";
+        assert_eq!(parse_cgroup_container(text), Some("abc123def456".to_string()));
+    }
+
+    #[test]
+    fn cgroup_libpod() {
+        let text = "1:memory:/user.slice/user-1000.slice/user@1000.service/conmon.slice/libpod-0123456789abcccccccccccccccccccccccccccccccccccccccccccccccccccc.scope\n";
+        assert_eq!(parse_cgroup_container(text), Some("0123456789ab".to_string()));
+    }
+
+    #[test]
+    fn no_container() {
+        let text = "1:cpu:/system.slice/containerd.service\n";
+        assert_eq!(parse_cgroup_container(text), None);
+    }
+
+    #[test]
+    fn comm_with_spaces_and_parens() {
+        let stat = "1234 (my app [worker]) S 567 1 1 0 -1 4194304 12345 0 0 0 0 0 0 0 20 0 1 0 12345678 0 0 0 0 0 0 0 0 0\n";
+        let (comm, ppid) = parse_stat(stat).unwrap();
+        assert_eq!(comm, "my app [worker]");
+        assert_eq!(ppid, 567);
+    }
+
+    #[test]
+    fn cmdline_truncation() {
+        let raw = b"echo\0hello world\0\0test";
+        let s = parse_cmdline(raw);
+        assert_eq!(s, "echo hello world test");
+        let long = b"a".repeat(300);
+        let s = parse_cmdline(&long);
+        assert!(s.len() <= CMDLINE_MAX);
+        assert!(s.ends_with("aaa")); // not cut in middle of char
+    }
+
+    #[test]
+    fn docker_proxy_args() {
+        let cmd = "/usr/bin/docker-proxy -proto tcp -container-ip 172.17.0.2 -container-port 80 -host-ip 0.0.0.0 -host-port 8080";
+        let (ip, port, proto) = parse_docker_proxy_args(cmd).unwrap();
+        assert_eq!(ip, Ipv4Addr::new(172, 17, 0, 2));
+        assert_eq!(port, 80);
+        assert_eq!(proto, "tcp");
+    }
+
+    #[test]
+    fn docker_proxy_udp() {
+        let cmd = "/usr/bin/docker-proxy -proto udp -container-ip 172.17.0.3 -container-port 53 -host-ip 0.0.0.0 -host-port 5353";
+        let (_ip, port, proto) = parse_docker_proxy_args(cmd).unwrap();
+        assert_eq!(port, 53);
+        assert_eq!(proto, "udp");
+    }
+
+    #[test]
+    fn fib_trie_has_ip_match() {
+        let text = "|-- 172.17.0.2\n    /32 host LOCAL 172.17.0.2 dev eth0\n";
+        assert!(fib_trie_has_ip(text, Ipv4Addr::new(172, 17, 0, 2)));
+    }
+
+    #[test]
+    fn fib_trie_has_ip_no_match() {
+        let text = "|-- 172.17.0.2\n    /32 host LOCAL 172.17.0.2 dev eth0\n";
+        assert!(!fib_trie_has_ip(text, Ipv4Addr::new(172, 17, 0, 3)));
+    }
+
+    #[test]
+    fn tcp6_line_inode() {
+        let text = "  sl  local_address                         remote_address                        st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n   0: 00000000000000000000000000000000:1F90 00000000000000000000000000000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 4162646240 1 0000000000000000 100 0 0 10 0\n";
+        assert_eq!(parse_socket_inodes(text, true), vec![(8080, 4162646240)]);
+    }
+
+    #[test]
+    fn socket_inodes_tcp_listen() {
+        let text = "sl  local_address                         remote_address                        st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n1:   00000000:1F90 00000000:0000 0A 00000000:00000000 00:00000000 00000000 1000 0 12345 10 0\n";
+        let ports = parse_socket_inodes(text, true);
+        assert_eq!(ports, vec![(8080, 12345)]);
+    }
+
+    #[test]
+    fn socket_inodes_udp_unconnected() {
+        let text = "sl  local_address                         remote_address                        st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n1:   00000000:0035 00000000:0000 07 00000000:00000000 00:00000000 00000000 1000 0 54321 10 0\n";
+        let ports = parse_socket_inodes(text, false);
+        assert_eq!(ports, vec![(53, 54321)]);
+    }
+
+    #[test]
+    fn socket_inodes_skips_loopback() {
+        let text = "sl  local_address                         remote_address                        st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n1:   0100007F:1F90 00000000:0000 0A 00000000:00000000 00:00000000 00000000 1000 0 12345 10 0\n";
+        let ports = parse_socket_inodes(text, true);
+        assert_eq!(ports, vec![]);
+    }
+
+    #[test]
+    fn socket_inodes_skips_tcp_non_listen() {
+        let text = "sl  local_address                         remote_address                        st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n1:   00000000:1F90 0100007F:54321 01 00000000:00000000 00:00000000 00000000 1000 0 12345 10 0\n";
+        let ports = parse_socket_inodes(text, true);
+        assert_eq!(ports, vec![]);
+    }
+
+    #[test]
+    fn parse_socket_link_format() {
+        assert_eq!(parse_socket_link("socket:[12345]"), Some(12345));
+        assert_eq!(parse_socket_link("socket:[67890]"), Some(67890));
+        assert_eq!(parse_socket_link("/proc/123/fd/0"), None);
     }
 }

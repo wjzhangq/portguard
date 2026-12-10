@@ -286,7 +286,7 @@ CLI 事件模型（仅 `monitor` 模式）：
 
 | 命令 | 级别 |
 |------|------|
-| `list` / `stats` / `samples` / `whoami` | 只读 |
+| `list` / `stats` / `samples` / `whoami` / `procs` | 只读 |
 | `config get` / `whitelist ls` / `blacklist ls` | 只读 |
 | `config set-mode` / `config set-mac-only` | 管理 |
 | `whitelist add/rm` / `blacklist add/rm` | 管理 |
@@ -310,6 +310,29 @@ pgctl stats [PORT]              # 流量统计，见 4.2
 pgctl samples [PORT]            # 采样数据，见 4.4
 pgctl whoami                    # 当前用户的权限级别
 ```
+
+### 6.1.1 端口对应的进程
+
+```bash
+pgctl procs [PORT]              # 监听端口对应的进程，含 Docker 容器内的进程
+
+# 输出示例：
+# PORT  PROTO  PID   PPID  CONTAINER     NAME          CMDLINE
+# 8080  tcp    1234  1     -             docker-proxy  /usr/bin/docker-proxy -proto tcp ...
+# 8080  tcp    5678  5650  3f2a9c1d0b7e  nginx         nginx: master process ...
+```
+
+- 只读取 `/proc`，不依赖 docker CLI、nsenter 或 ss。
+- 端口 → socket inode → 持有进程（`/proc/<pid>/fd`），容器 ID 取自 `/proc/<pid>/cgroup`。
+- 持有者为 docker-proxy 时，按其 `-container-ip`、`-container-port` 参数和各容器的 `/proc/<pid>/net/fib_trie` 找到目标容器，再查容器内的监听进程。host 网络的容器进程直接标注容器 ID。
+- 不指定端口时列出所有监听端口。
+
+已知限制：
+
+- Docker 配置 `userland-proxy: false` 时端口只通过 DNAT 转发，`/proc` 中查不到对应关系，结果为空并给出提示。
+- 不提供容器名称（需要 docker API），只显示 12 位短 ID。
+- `procs` 为只读级别，只读用户可以看到完整命令行，其中可能包含密码等参数。
+- 只按需查询，不在 2 秒轮询中采集，也不写入审计日志。
 
 ### 6.2 端口配置
 

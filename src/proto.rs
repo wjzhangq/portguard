@@ -98,6 +98,9 @@ pub enum Request {
         port: u16,
         rate: u32,
     },
+    Procs {
+        port: Option<u16>,
+    },
 }
 
 impl Request {
@@ -111,6 +114,7 @@ impl Request {
                 | Request::Whoami
                 | Request::ConfigGet { .. }
                 | Request::ListLs { .. }
+                | Request::Procs { .. }
         )
     }
 }
@@ -159,6 +163,9 @@ pub enum Data {
     Rules {
         kind: ListKind,
         rules: Vec<RuleRow>,
+    },
+    Procs {
+        procs: Vec<ProcRow>,
     },
 }
 
@@ -222,6 +229,18 @@ pub struct SampleState {
     /// Reason sampling is unavailable.
     #[serde(default)]
     pub unavailable: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProcRow {
+    pub port: u16,
+    pub proto: String,
+    pub pid: u32,
+    pub ppid: u32,
+    pub name: String,
+    pub cmdline: String,
+    pub container: Option<String>,
+    pub via_proxy: bool,
 }
 
 impl Response {

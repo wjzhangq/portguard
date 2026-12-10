@@ -4,7 +4,7 @@ use anyhow::Result;
 use portguard::backend::{Backend, ChainCounters, MemoryBackend};
 use portguard::conntrack::{Conn, TCP};
 use portguard::ops::{Caller, Core, Sys};
-use portguard::procfs::Protos;
+use portguard::procfs::{PortOwner, ProcInfo, Protos};
 use portguard::proto::*;
 use portguard::samples::Samples;
 use portguard::state::State;
@@ -22,6 +22,7 @@ struct FakeSys {
     arp: Vec<(Ipv4Addr, Mac)>,
     gateways: Vec<Mac>,
     counters: RefCell<BTreeMap<u16, ChainCounters>>,
+    owners: Vec<PortOwner>,
 }
 
 impl Sys for FakeSys {
@@ -49,6 +50,13 @@ impl Sys for FakeSys {
     }
     fn counters(&self) -> Result<BTreeMap<u16, ChainCounters>> {
         Ok(self.counters.borrow().clone())
+    }
+    fn owners(&self, port: Option<u16>) -> Vec<PortOwner> {
+        self.owners
+            .iter()
+            .filter(|o| port.is_none_or(|p| p == o.port))
+            .cloned()
+            .collect()
     }
 }
 
@@ -343,4 +351,64 @@ fn sampling_unavailable() {
     // Reload keeps sampling off.
     assert!(c.handle(&admin(), Request::Reload).ok);
     assert_eq!(c.state.backend.current().unwrap().ports[&80].sample, None);
+}
+
+fn proc(pid: u32, comm: &str, container: Option<&str>) -> ProcInfo {
+    ProcInfo {
+        pid,
+        ppid: 1,
+        comm: comm.into(),
+        cmdline: comm.into(),
+        container: container.map(Into::into),
+    }
+}
+
+#[test]
+fn procs_rows_and_filter() {
+    let sys = FakeSys {
+        owners: vec![
+            PortOwner {
+                port: 22,
+                proto: "tcp",
+                host: vec![proc(100, "sshd", None)],
+                inner: vec![],
+            },
+            PortOwner {
+                port: 8080,
+                proto: "tcp",
+                host: vec![proc(200, "docker-proxy", None)],
+                inner: vec![proc(300, "nginx", Some("3f2a9c1d0b7e"))],
+            },
+        ],
+        ..Default::default()
+    };
+    let (_d, mut c) = setup(sys);
+    let read = Caller {
+        level: Level::Read,
+        ..admin()
+    };
+    assert!(!Request::Procs { port: None }.is_admin());
+    let r = c.handle(&read, Request::Procs { port: Some(8080) });
+    let Some(Data::Procs { procs }) = r.data else {
+        panic!("{r:?}")
+    };
+    let rows: Vec<(u32, &str, Option<&str>, bool)> = procs
+        .iter()
+        .map(|p| (p.pid, p.name.as_str(), p.container.as_deref(), p.via_proxy))
+        .collect();
+    assert_eq!(
+        rows,
+        vec![
+            (200, "docker-proxy", None, false),
+            (300, "nginx", Some("3f2a9c1d0b7e"), true),
+        ]
+    );
+    let r = c.handle(&read, Request::Procs { port: None });
+    let Some(Data::Procs { procs }) = r.data else {
+        panic!("{r:?}")
+    };
+    assert_eq!(procs.len(), 3);
+    // Nothing listening: empty result with a hint.
+    let r = c.handle(&read, Request::Procs { port: Some(9999) });
+    assert!(r.ok && r.messages[0].contains("userland-proxy"));
 }

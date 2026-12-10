@@ -24,6 +24,7 @@ pub trait Sys {
     fn arp(&self) -> Vec<(Ipv4Addr, Mac)>;
     fn gateway_macs(&self) -> Vec<Mac>;
     fn counters(&self) -> Result<BTreeMap<u16, ChainCounters>>;
+    fn owners(&self, port: Option<u16>) -> Vec<crate::procfs::PortOwner>;
 }
 
 /// The real system: /proc, ctnetlink, nftables counters.
@@ -44,6 +45,9 @@ impl Sys for RealSys {
     }
     fn gateway_macs(&self) -> Vec<Mac> {
         procfs::gateway_macs()
+    }
+    fn owners(&self, port: Option<u16>) -> Vec<crate::procfs::PortOwner> {
+        procfs::owners(port)
     }
     fn counters(&self) -> Result<BTreeMap<u16, ChainCounters>> {
         crate::backend::read_counters()
@@ -395,6 +399,18 @@ impl<B: Backend, S: Sys> Core<B, S> {
                     .map(|p| rows(list_of(p, kind)))
                     .unwrap_or_default();
                 Response::ok(Some(Data::Rules { kind, rules }), vec![])
+            }
+            Request::Procs { port } => {
+                let procs = proc_rows(self.sys.owners(port));
+                let mut m = vec![];
+                if procs.is_empty() {
+                    if let Some(p) = port {
+                        m.push(format!(
+                            "no process found listening on port {p}; if it is published by docker with userland-proxy: false, the DNAT target is not visible in /proc"
+                        ));
+                    }
+                }
+                Response::ok(Some(Data::Procs { procs }), m)
             }
             Request::Reload => {
                 let mut m = self.reload()?;
@@ -788,4 +804,30 @@ impl<B: Backend, S: Sys> Core<B, S> {
             blacklist: rows(&pc.blacklist),
         })
     }
+}
+
+/// One row per process: host holders first, then the container processes
+/// reached through docker-proxy.
+pub fn proc_rows(owners: Vec<procfs::PortOwner>) -> Vec<ProcRow> {
+    let mut out = vec![];
+    for o in owners {
+        let tagged = o
+            .host
+            .into_iter()
+            .map(|p| (p, false))
+            .chain(o.inner.into_iter().map(|p| (p, true)));
+        for (p, via_proxy) in tagged {
+            out.push(ProcRow {
+                port: o.port,
+                proto: o.proto.to_string(),
+                pid: p.pid,
+                ppid: p.ppid,
+                name: p.comm,
+                cmdline: p.cmdline,
+                container: p.container,
+                via_proxy,
+            });
+        }
+    }
+    out
 }

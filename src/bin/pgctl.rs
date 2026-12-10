@@ -32,6 +32,8 @@ enum Cmd {
     Samples { port: Option<u16> },
     /// Show your permission level
     Whoami,
+    /// Processes listening on ports (including Docker containers)
+    Procs { port: Option<u16> },
     /// Port configuration
     #[command(subcommand)]
     Config(ConfigCmd),
@@ -204,6 +206,7 @@ fn request(cmd: Cmd) -> Result<Request> {
         Cmd::Stats { port } => Request::Stats { port },
         Cmd::Samples { port } => Request::Samples { port },
         Cmd::Whoami => Request::Whoami,
+        Cmd::Procs { port } => Request::Procs { port },
         Cmd::Reload => Request::Reload,
         Cmd::Config(ConfigCmd::Get { port }) => Request::ConfigGet { port },
         Cmd::Config(ConfigCmd::SetMode {
@@ -418,6 +421,26 @@ fn print(data: Data) {
             }
         }
         Data::Rules { kind, rules } => rule_rows(kind, &rules),
+        Data::Procs { procs } => {
+            let rows = procs
+                .into_iter()
+                .map(|p| {
+                    vec![
+                        p.port.to_string(),
+                        p.proto,
+                        p.pid.to_string(),
+                        p.ppid.to_string(),
+                        p.container.unwrap_or_else(|| "-".into()),
+                        p.name,
+                        p.cmdline,
+                    ]
+                })
+                .collect();
+            table(
+                &["PORT", "PROTO", "PID", "PPID", "CONTAINER", "NAME", "CMDLINE"],
+                rows,
+            );
+        }
     }
 }
 

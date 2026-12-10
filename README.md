@@ -56,7 +56,7 @@ pgctl ──Unix socket──▶ portguard 守护进程（src/daemon.rs、src/op
 | `daemon.rs` | tokio 主循环：Unix socket 服务、每 2 秒轮询、信号处理、NFLOG 采样线程 |
 | `proto.rs` | pgctl 与守护进程之间的 JSON 协议（每个连接一行请求、一行响应） |
 | `auth.rs` | `SO_PEERCRED` 取 uid，按 NSS 查询用户组，判定只读/管理权限 |
-| `procfs.rs` | 从 `/proc` 读取监听端口、默认网关、ARP 表、全局 IPv6 地址 |
+| `procfs.rs` | 从 `/proc` 读取监听端口、端口对应的进程（含 Docker 容器）、默认网关、ARP 表、全局 IPv6 地址 |
 | `conntrack.rs` | ctnetlink：列出和删除 IPv4 连接跟踪记录 |
 | `nflog.rs` / `samples.rs` | 绑定 NFLOG group（自动选择）接收采样报文；内存中按端口、IP/MAC 聚合，LRU 淘汰 |
 
@@ -212,6 +212,7 @@ pgctl list                      # 列出端口
 pgctl stats [PORT]              # 流量统计
 pgctl samples [PORT]            # 采样数据
 pgctl whoami                    # 当前用户权限
+pgctl procs [PORT]              # 端口对应的进程（含 Docker 容器）
 ```
 
 ### 端口配置
@@ -254,9 +255,29 @@ pgctl sample rate PORT RATE     # 0 表示不限速
 
 所有命令都支持 `--socket PATH`（默认 `/run/portguard/portguard.sock`）和 `--json`（输出原始响应）。需要确认的操作（删除名单的模式切换、空白名单的 deny、封禁网关 MAC、封禁受保护端口上已建立连接的来源）会列出影响并以退出码 1 返回，加 `--force` 后执行。
 
+### 端口对应的进程
+
+```bash
+pgctl procs                     # 所有监听端口对应的进程
+pgctl procs 8080                # 指定端口对应的进程
+```
+
+输出表格包含以下列：PORT（端口）、PROTO（协议）、PID、PPID、CONTAINER（12 位短 ID，宿主机进程为 `-`）、NAME（进程名）、CMDLINE（命令行）。
+
+- 通过 docker-proxy 穿透找到的容器内进程，在 `--json` 输出中 `via_proxy` 为 `true`。
+- `procs` 属于只读级别，与 `list`、`stats` 相同。
+
+**已知限制：**
+
+- 若 Docker 以 `userland-proxy: false` 启动，端口只通过 DNAT 转发，宿主机 `/proc` 中查不到对应关系，结果为空并提示 "if it is published by docker with userland-proxy: false, the DNAT target is not visible in /proc"。
+- 容器名称需要 docker API 查询，暂不提供；只显示 12 位短 ID。
+- 只读级别用户可以看到完整命令行，其中可能包含密码等参数。
+- 只在执行命令时查询，不在 2 秒轮询中采集，也不写入审计日志。
+
 ## 运行时行为
 
 - **监听端口**：每 2 秒读取 `/proc/net/{tcp,tcp6,udp,udp6}`。只绑定在回环地址上的 socket 不计入；位于 `ip_local_port_range` 内的未连接 UDP socket 视为客户端 socket（如 DNS 查询）不计入，避免受管端口频繁变化。
+- **端口进程查询**：`pgctl procs` 从 `/proc/net/{tcp,tcp6,udp,udp6}` 取端口对应的 socket inode，遍历 `/proc/<pid>/fd` 找到持有该 socket 的进程，并从 `/proc/<pid>/cgroup` 解析容器 ID（docker、containerd、podman）。持有者是 docker-proxy 时，从其命令行取 `-container-ip` 和 `-container-port`，用各容器的 `/proc/<pid>/net/fib_trie` 找出拥有该 IP 的容器，再在该容器的网络命名空间中找监听进程。host 网络的容器进程直接持有宿主机 socket，直接标注容器 ID。
 - **黑名单过期**：内核按 timeout 删除元素；守护进程发现配置中有已过期条目时写回配置文件将其删除。文件被手工修改且未 reload 时跳过写回，reload 后再处理。
 - **断开已建立连接**：通过 ctnetlink 删除 conntrack 记录。MAC 规则按 `/proc/net/arp` 把 MAC 换算成 IP 后匹配。源地址为回环地址或等于目的地址的本机连接不处理。受保护端口的检查只在向受保护端口添加黑名单时进行。
 - **采样**：启动时从 NFLOG group 100 开始依次尝试到 199，使用第一个未被占用的 group，日志和 `pgctl config get PORT` 会显示实际使用的号码。其他程序的 log 规则如果也发到这个 group，报文前缀不是 `pg:`，会被忽略。全部被占用或 nfnetlink_log 不可用时，守护进程照常运行，不下发采样规则，`config get` 显示 unavailable 及原因，`pgctl sample` 命令返回错误。`pgctl sample enable/disable/rate` 的设置只在内存中，reload 后保留，守护进程重启后恢复为配置文件中的 `sample.rate`。
