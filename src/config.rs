@@ -6,10 +6,13 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write;
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::str::FromStr;
 
-use crate::types::{Config, Mac, Mode, Net, PortConfig, Rule, SampleConfig};
+use crate::types::{
+    Config, Mac, Mode, Net, PortConfig, Rule, SampleConfig, SampleCtl, ServerConfig,
+};
 
 pub const CONFIG_PATH: &str = "/etc/portguard/config.yaml";
 /// Start of the load warning for a blacklist entry that had already expired.
@@ -45,6 +48,26 @@ struct RawConfig {
     sample: Option<RawSample>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     ports: BTreeMap<u16, RawPort>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    server: Option<RawServer>,
+}
+
+#[derive(Debug, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct RawServer {
+    url: String,
+    token: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    insecure: bool,
+}
+
+#[derive(Debug, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct RawSampling {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    enabled: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rate: Option<u32>,
 }
 
 #[derive(Debug, Default, Deserialize, Serialize)]
@@ -69,6 +92,8 @@ struct RawPort {
     whitelist: Option<Vec<RawRule>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     blacklist: Option<Vec<RawRule>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sampling: Option<RawSampling>,
 }
 
 #[derive(Debug, Default, Deserialize, Serialize)]
@@ -100,7 +125,18 @@ pub fn file_sha256(path: &Path) -> Result<String> {
 pub fn load(path: &Path) -> Result<Loaded> {
     let data = fs::read(path).with_context(|| format!("read config file {}", path.display()))?;
     let text = std::str::from_utf8(&data).context("config file is not valid UTF-8")?;
-    let (config, warnings) = parse(text, chrono::Utc::now())?;
+    let (config, mut warnings) = parse(text, chrono::Utc::now())?;
+    if config.server.is_some() {
+        if let Ok(meta) = fs::metadata(path) {
+            if meta.permissions().mode() & 0o077 != 0 {
+                warnings.push(format!(
+                    "{} contains the server token but is readable by group/other; run chmod 600 {}",
+                    path.display(),
+                    path.display()
+                ));
+            }
+        }
+    }
     Ok(Loaded {
         config,
         sha256: sha256_hex(&data),
@@ -241,8 +277,36 @@ pub fn parse(text: &str, now: chrono::DateTime<chrono::Utc>) -> Result<(Config, 
             warnings.push(format!("{at}: mac_only disabled for non-deny mode"));
             pc.mac_only = false;
         }
+        if let Some(rs) = rp.sampling {
+            if pc.mode.unwrap_or(default_mode) == Mode::Monitor {
+                pc.sampling = Some(SampleCtl {
+                    enabled: rs.enabled.unwrap_or(true),
+                    rate: rs.rate,
+                });
+            } else {
+                warnings.push(format!("{at}: sampling ignored for non-monitor mode"));
+            }
+        }
         ports.insert(port, pc);
     }
+
+    let server = match raw.server {
+        Some(s) => {
+            let lower = s.url.to_ascii_lowercase();
+            if !(lower.starts_with("ws://") || lower.starts_with("wss://")) {
+                bail!("server.url: must start with ws:// or wss://");
+            }
+            if s.token.trim().is_empty() {
+                bail!("server.token: must not be empty");
+            }
+            Some(ServerConfig {
+                url: s.url,
+                token: s.token,
+                insecure: s.insecure,
+            })
+        }
+        None => None,
+    };
 
     let config = Config {
         default_mode,
@@ -256,6 +320,7 @@ pub fn parse(text: &str, now: chrono::DateTime<chrono::Utc>) -> Result<(Config, 
         gateway_macs,
         sample,
         ports,
+        server,
     };
     Ok((config, warnings))
 }
@@ -299,6 +364,10 @@ pub fn to_yaml(c: &Config) -> Result<String> {
                 mac_only: p.mac_only,
                 whitelist: list(&p.whitelist),
                 blacklist: list(&p.blacklist),
+                sampling: p.sampling.map(|s| RawSampling {
+                    enabled: Some(s.enabled),
+                    rate: s.rate,
+                }),
             };
             (*port, raw)
         })
@@ -317,6 +386,11 @@ pub fn to_yaml(c: &Config) -> Result<String> {
             rate: Some(c.sample.rate),
         }),
         ports,
+        server: c.server.as_ref().map(|s| RawServer {
+            url: s.url.clone(),
+            token: s.token.clone(),
+            insecure: s.insecure,
+        }),
     };
     Ok(serde_yaml::to_string(&raw)?)
 }
@@ -346,6 +420,10 @@ pub fn save(path: &Path, c: &Config, expected_sha256: Option<&str>) -> Result<St
         let mut f = fs::File::create(&tmp).with_context(|| format!("create {}", tmp.display()))?;
         f.write_all(text.as_bytes())?;
         f.sync_all()?;
+        // Set 0600 permissions when server is configured
+        if c.server.is_some() {
+            f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        }
         fs::rename(&tmp, path).with_context(|| format!("rename to {}", path.display()))?;
         if let Ok(d) = fs::File::open(dir) {
             let _ = d.sync_all();
@@ -459,5 +537,77 @@ ports:
         // Manual edit: write refused.
         fs::write(&path, "default_mode: deny\n").unwrap();
         assert!(save(&path, &c, Some(&h2)).is_err());
+    }
+
+    const REMOTE: &str = r#"
+server: { url: "wss://pg.example.com/ws", token: "s3cret-token" }
+ports:
+  8080:
+    mode: monitor
+    sampling: { enabled: false }
+  9090:
+    mode: monitor
+    sampling: { rate: 50 }
+  3306:
+    mode: deny
+    sampling: { rate: 10 }
+    whitelist: [{ ip: 10.0.0.1 }]
+"#;
+
+    #[test]
+    fn parse_server_and_sampling() {
+        let (c, w) = parse(REMOTE, now()).unwrap();
+        let s = c.server.as_ref().unwrap();
+        assert_eq!(s.url, "wss://pg.example.com/ws");
+        assert_eq!(s.token, "s3cret-token");
+        assert!(!s.insecure);
+        assert_eq!(
+            c.ports[&8080].sampling,
+            Some(SampleCtl { enabled: false, rate: None })
+        );
+        assert_eq!(
+            c.ports[&9090].sampling,
+            Some(SampleCtl { enabled: true, rate: Some(50) })
+        );
+        // Dropped with a warning on a non-monitor port.
+        assert_eq!(c.ports[&3306].sampling, None);
+        assert!(w.iter().any(|w| w.contains("sampling ignored")), "{w:?}");
+        assert!(!format!("{c:?}").contains("s3cret-token"));
+    }
+
+    #[test]
+    fn server_validation() {
+        let bad = [
+            "server: { url: \"https://x/ws\", token: t }",
+            "server: { url: \"wss://x/ws\", token: \"\" }",
+            "server: { url: \"wss://x/ws\" }",
+            "server: { url: \"wss://x/ws\", token: t, extra: 1 }",
+            "ports: {80: {mode: monitor, sampling: {bogus: 1}}}",
+        ];
+        for b in bad {
+            assert!(parse(b, now()).is_err(), "should fail: {b}");
+        }
+        let (c, _) = parse("server: { url: \"WS://x/ws\", token: t, insecure: true }", now()).unwrap();
+        assert!(c.server.unwrap().insecure);
+    }
+
+    #[test]
+    fn save_server_mode_0600_and_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.yaml");
+        let (c, _) = parse(REMOTE, now()).unwrap();
+        save(&path, &c, None).unwrap();
+        let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        let loaded = load(&path).unwrap();
+        assert_eq!(loaded.config.server, c.server);
+        assert_eq!(loaded.config.ports[&8080].sampling, c.ports[&8080].sampling);
+        assert_eq!(loaded.config.ports[&9090].sampling, c.ports[&9090].sampling);
+        assert!(!loaded.warnings.iter().any(|w| w.contains("chmod 600")));
+        // Group/other readable file with a token: warn on load.
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        let loaded = load(&path).unwrap();
+        assert!(loaded.warnings.iter().any(|w| w.contains("chmod 600")));
+        assert!(!loaded.warnings.iter().any(|w| w.contains("s3cret-token")));
     }
 }

@@ -1,0 +1,626 @@
+//! Wire types of the remote management protocol (protocol.md v1).
+//! Every frame is a JSON text message wrapped in an [`Envelope`].
+//! Receivers ignore unknown fields, so no struct denies them.
+
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::io::Read;
+
+use crate::proto::{ErrorCode, Request, Response, SampleState, StatRow};
+use crate::types::{Mac, Mode, Net};
+
+pub const PROTOCOL: u32 = 1;
+
+/// Max rules per list and comment length accepted from the server.
+pub const MAX_RULES: usize = 10_000;
+pub const MAX_COMMENT: usize = 256;
+
+/// Message wrapper: `{type, id, reply_to?, ts, data}`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Envelope {
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_to: Option<String>,
+    pub ts: DateTime<Utc>,
+    #[serde(default)]
+    pub data: Value,
+}
+
+impl Envelope {
+    pub fn new(kind: &str, data: impl Serialize) -> Self {
+        Self {
+            kind: kind.to_string(),
+            id: new_id(),
+            reply_to: None,
+            ts: Utc::now(),
+            data: serde_json::to_value(data).unwrap_or(Value::Null),
+        }
+    }
+
+    /// A message answering the envelope with id `to`.
+    pub fn reply(kind: &str, to: &str, data: impl Serialize) -> Self {
+        Self {
+            reply_to: Some(to.to_string()),
+            ..Self::new(kind, data)
+        }
+    }
+
+    /// Parse `data` as `T`.
+    pub fn parse<T: serde::de::DeserializeOwned>(&self) -> Result<T, ErrorObj> {
+        serde_json::from_value(self.data.clone()).map_err(|e| {
+            ErrorObj::new(
+                ErrorCode::InvalidArgument,
+                format!("invalid {} data: {e}", self.kind),
+            )
+        })
+    }
+}
+
+/// Random 128-bit hex id from /dev/urandom (time-based fallback).
+pub fn new_id() -> String {
+    let mut b = [0u8; 16];
+    let ok = std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut b))
+        .is_ok();
+    if !ok {
+        let n = Utc::now().timestamp_nanos_opt().unwrap_or_default() as u128;
+        b = (n ^ ((std::process::id() as u128) << 64)).to_le_bytes();
+    }
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+/// Random value in `0..n` (for backoff jitter).
+pub fn random_below(n: u64) -> u64 {
+    if n == 0 {
+        return 0;
+    }
+    let id = new_id();
+    u64::from_str_radix(&id[..16], 16).unwrap_or_default() % n
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Interface {
+    pub name: String,
+    #[serde(default)]
+    pub mac: Option<Mac>,
+    /// `a.b.c.d/len` strings.
+    #[serde(default)]
+    pub ipv4: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Capabilities {
+    pub sampling: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sampling_unavailable: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nflog_group: Option<u16>,
+    pub conntrack: bool,
+    pub rule_hits: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Hello {
+    pub protocol: u32,
+    pub agent_version: String,
+    pub hostname: String,
+    pub client_ip: String,
+    pub interfaces: Vec<Interface>,
+    pub machine_id: String,
+    pub boot_id: String,
+    pub kernel: String,
+    pub revision: u64,
+    pub last_seq: u64,
+    pub capabilities: Capabilities,
+    pub protected_ports: Vec<u16>,
+}
+
+fn default_stats_interval() -> u64 {
+    60
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Welcome {
+    pub protocol: u32,
+    #[serde(default)]
+    pub client_id: String,
+    #[serde(default)]
+    pub acked_seq: u64,
+    #[serde(default = "default_stats_interval")]
+    pub stats_interval_secs: u64,
+    #[serde(default)]
+    pub snapshot_required: bool,
+}
+
+/// A whitelist/blacklist rule on the wire: exactly one of `ip` / `mac`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PolicyRule {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ip: Option<Net>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mac: Option<Mac>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comment: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<DateTime<Utc>>,
+}
+
+fn yes() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PolicySampling {
+    #[serde(default = "yes")]
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rate: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PolicyPort {
+    pub port: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<Mode>,
+    #[serde(default)]
+    pub mac_only: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub whitelist: Vec<PolicyRule>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub blacklist: Vec<PolicyRule>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sampling: Option<PolicySampling>,
+}
+
+/// Global sampling settings; `max_age` is a humantime string like `7d`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PolicySample {
+    pub max_sources_per_port: usize,
+    pub max_age: String,
+    pub rate: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Policy {
+    pub default_mode: Mode,
+    #[serde(default)]
+    pub gateway_macs: Vec<Mac>,
+    pub sample: PolicySample,
+    #[serde(default)]
+    pub ports: Vec<PolicyPort>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Sync {
+    pub revision: u64,
+    pub policy: Policy,
+    #[serde(default)]
+    pub keep_established: bool,
+}
+
+/// `{code, message}` error object used inside results.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ErrorObj {
+    pub code: ErrorCode,
+    pub message: String,
+}
+
+impl ErrorObj {
+    pub fn new(code: ErrorCode, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SyncResult {
+    pub ok: bool,
+    pub revision: u64,
+    #[serde(default)]
+    pub warnings: Vec<String>,
+    #[serde(default)]
+    pub messages: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<ErrorObj>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CmdData {
+    pub cmd: String,
+    #[serde(default)]
+    pub revision: Option<u64>,
+    #[serde(default)]
+    pub operator: Option<String>,
+    #[serde(default)]
+    pub args: Value,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SampleSort {
+    #[default]
+    Count,
+    LastSeen,
+}
+
+pub const SAMPLES_MAX_LIMIT: usize = 5000;
+
+fn default_limit() -> usize {
+    1000
+}
+
+/// Paging arguments of the remote `samples` command.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SamplesArgs {
+    #[serde(default = "default_limit")]
+    pub limit: usize,
+    #[serde(default)]
+    pub offset: usize,
+    #[serde(default)]
+    pub sort: SampleSort,
+}
+
+impl Default for SamplesArgs {
+    fn default() -> Self {
+        Self {
+            limit: default_limit(),
+            offset: 0,
+            sort: SampleSort::Count,
+        }
+    }
+}
+
+/// Commands the server may send. `whoami` and `reload` are local only.
+const REMOTE_CMDS: &[&str] = &[
+    "list",
+    "stats",
+    "samples",
+    "config_get",
+    "set_mode",
+    "set_mac_only",
+    "list_add",
+    "list_rm",
+    "list_ls",
+    "sample_enable",
+    "sample_disable",
+    "sample_clear",
+    "sample_rate",
+    "procs",
+];
+
+/// Commands with `force` / `keep_established` flags that default to false.
+const FLAG_CMDS: &[(&str, &[&str])] = &[
+    ("set_mode", &["force", "keep_established"]),
+    ("list_add", &["force", "keep_established"]),
+    ("list_rm", &["keep_established"]),
+];
+
+/// Convert a remote `cmd` into a [`Request`] by deserializing
+/// `{"cmd": cmd, ...args}`, so argument names match pgctl exactly.
+/// Missing `force` / `keep_established` flags default to false.
+/// `samples` also returns its paging arguments.
+pub fn decode_cmd(c: &CmdData) -> Result<(Request, Option<SamplesArgs>), ErrorObj> {
+    if !REMOTE_CMDS.contains(&c.cmd.as_str()) {
+        return Err(ErrorObj::new(
+            ErrorCode::UnknownCommand,
+            format!("unknown command {:?}", c.cmd),
+        ));
+    }
+    let bad = |m: String| ErrorObj::new(ErrorCode::InvalidArgument, m);
+    let mut obj = match &c.args {
+        Value::Null => serde_json::Map::new(),
+        Value::Object(m) => m.clone(),
+        _ => return Err(bad(format!("{}: args must be an object", c.cmd))),
+    };
+    let mut paging = None;
+    if c.cmd == "samples" {
+        let mut a = SamplesArgs::default();
+        if let Some(v) = obj.remove("limit") {
+            a.limit = serde_json::from_value(v).map_err(|e| bad(format!("limit: {e}")))?;
+        }
+        if let Some(v) = obj.remove("offset") {
+            a.offset = serde_json::from_value(v).map_err(|e| bad(format!("offset: {e}")))?;
+        }
+        if let Some(v) = obj.remove("sort") {
+            a.sort = serde_json::from_value(v).map_err(|e| bad(format!("sort: {e}")))?;
+        }
+        if a.limit > SAMPLES_MAX_LIMIT {
+            return Err(bad(format!("limit cannot exceed {SAMPLES_MAX_LIMIT}")));
+        }
+        paging = Some(a);
+    }
+    if let Some((_, flags)) = FLAG_CMDS.iter().find(|(n, _)| *n == c.cmd) {
+        for f in *flags {
+            obj.entry(f.to_string()).or_insert(Value::Bool(false));
+        }
+    }
+    obj.insert("cmd".into(), Value::String(c.cmd.clone()));
+    let req = serde_json::from_value(Value::Object(obj))
+        .map_err(|e| bad(format!("invalid {} arguments: {e}", c.cmd)))?;
+    Ok((req, paging))
+}
+
+/// Result of a remote command.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CmdResult {
+    pub ok: bool,
+    pub revision: u64,
+    #[serde(default)]
+    pub messages: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<ErrorObj>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result: Option<Value>,
+}
+
+impl CmdResult {
+    pub fn from_response(resp: Response, revision: u64) -> Self {
+        let error = if !resp.ok {
+            let code = if resp.need_force {
+                ErrorCode::NeedForce
+            } else {
+                resp.code.unwrap_or(ErrorCode::InvalidArgument)
+            };
+            Some(ErrorObj::new(code, resp.error.unwrap_or_else(|| "command failed".into())))
+        } else {
+            None
+        };
+        let result = resp.data.map(|d| serde_json::to_value(d).unwrap_or(Value::Null));
+        Self {
+            ok: resp.ok,
+            revision,
+            messages: resp.messages,
+            error,
+            result,
+        }
+    }
+}
+
+/// An op uploaded to the server.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Op {
+    pub seq: u64,
+    pub at: DateTime<Utc>,
+    pub source: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user: Option<String>,
+    pub base_revision: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request: Option<Request>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy: Option<Policy>,
+}
+
+/// Ack for uploaded ops.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OpAck {
+    pub acked_seq: u64,
+    pub revision: u64,
+    pub results: Vec<OpResult>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OpResult {
+    pub seq: u64,
+    pub accepted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// Ports report sent after sync or periodically.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PortsReport {
+    pub revision: u64,
+    pub ports: Vec<PortReportRow>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PortReportRow {
+    pub port: u16,
+    pub tcp: bool,
+    pub udp: bool,
+    pub open: bool,
+    pub mode: Mode,
+    pub configured: bool,
+    pub protected: bool,
+    pub mac_only: bool,
+    pub whitelist: usize,
+    pub blacklist: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sampling: Option<SampleState>,
+}
+
+/// Stats report sent periodically.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StatsReport {
+    pub boot_id: String,
+    pub stats: Vec<StatRow>,
+}
+
+/// An event from the daemon.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Event {
+    pub event: String,
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, Value>,
+}
+
+/// Error message from server.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ErrorMsg {
+    pub code: String,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_after_secs: Option<u64>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn envelope_roundtrip() {
+        let data = serde_json::json!({"foo": "bar"});
+        let env = Envelope::new("test", data.clone());
+        assert_eq!(env.kind, "test");
+        assert_eq!(env.reply_to, None);
+        assert_eq!(env.data, data);
+
+        let json = serde_json::to_string(&env).unwrap();
+        let parsed: Envelope = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed.kind, env.kind);
+        assert_eq!(parsed.id, env.id);
+        assert_eq!(parsed.data, env.data);
+    }
+
+    #[test]
+    fn envelope_reply() {
+        let env = Envelope::reply("response", "orig-id", serde_json::json!({"ok": true}));
+        assert_eq!(env.kind, "response");
+        assert_eq!(env.reply_to, Some("orig-id".to_string()));
+        assert!(env.id != "orig-id");
+    }
+
+    #[test]
+    fn decode_cmd_unknown() {
+        let cmd = CmdData {
+            cmd: "unknown_cmd".to_string(),
+            revision: None,
+            operator: None,
+            args: Value::Null,
+        };
+        let err = decode_cmd(&cmd).unwrap_err();
+        assert_eq!(err.code, ErrorCode::UnknownCommand);
+    }
+
+    #[test]
+    fn decode_cmd_local_only() {
+        let cmd = CmdData {
+            cmd: "whoami".to_string(),
+            revision: None,
+            operator: None,
+            args: Value::Null,
+        };
+        let err = decode_cmd(&cmd).unwrap_err();
+        assert_eq!(err.code, ErrorCode::UnknownCommand);
+
+        let cmd = CmdData {
+            cmd: "reload".to_string(),
+            revision: None,
+            operator: None,
+            args: Value::Null,
+        };
+        let err = decode_cmd(&cmd).unwrap_err();
+        assert_eq!(err.code, ErrorCode::UnknownCommand);
+    }
+
+    #[test]
+    fn decode_cmd_flags_defaults() {
+        // set_mode without flags should default to false
+        let cmd = CmdData {
+            cmd: "set_mode".to_string(),
+            revision: None,
+            operator: None,
+            args: serde_json::json!({"port": 80, "mode": "allow"}),
+        };
+        let (req, _) = decode_cmd(&cmd).unwrap();
+        match req {
+            Request::SetMode {
+                port, mode, force, keep_established, ..
+            } => {
+                assert_eq!(port, 80);
+                assert_eq!(mode, Mode::Allow);
+                assert!(!force);
+                assert!(!keep_established);
+            }
+            _ => panic!("expected SetMode"),
+        }
+    }
+
+    #[test]
+    fn decode_cmd_flags_explicit() {
+        let cmd = CmdData {
+            cmd: "set_mode".to_string(),
+            revision: None,
+            operator: None,
+            args: serde_json::json!({"port": 80, "mode": "allow", "force": true}),
+        };
+        let (req, _) = decode_cmd(&cmd).unwrap();
+        match req {
+            Request::SetMode {
+                force, keep_established, ..
+            } => {
+                assert!(force);
+                assert!(!keep_established);
+            }
+            _ => panic!("expected SetMode"),
+        }
+    }
+
+    #[test]
+    fn decode_cmd_samples_args() {
+        let cmd = CmdData {
+            cmd: "samples".to_string(),
+            revision: None,
+            operator: None,
+            args: serde_json::json!({"port": 80, "limit": 2000, "sort": "last_seen"}),
+        };
+        let (req, paging) = decode_cmd(&cmd).unwrap();
+        let paging = paging.unwrap();
+        assert_eq!(paging.limit, 2000);
+        assert_eq!(paging.offset, 0);
+        assert_eq!(paging.sort, SampleSort::LastSeen);
+        match req {
+            Request::Samples { port } => {
+                assert_eq!(port, Some(80));
+            }
+            _ => panic!("expected Samples"),
+        }
+    }
+
+    #[test]
+    fn decode_cmd_samples_limit_too_high() {
+        let cmd = CmdData {
+            cmd: "samples".to_string(),
+            revision: None,
+            operator: None,
+            args: serde_json::json!({"port": 80, "limit": 6000}),
+        };
+        let err = decode_cmd(&cmd).unwrap_err();
+        assert_eq!(err.code, ErrorCode::InvalidArgument);
+    }
+
+    #[test]
+    fn decode_cmd_bad_arg() {
+        let cmd = CmdData {
+            cmd: "set_mode".to_string(),
+            revision: None,
+            operator: None,
+            args: serde_json::json!("not an object"),
+        };
+        let err = decode_cmd(&cmd).unwrap_err();
+        assert_eq!(err.code, ErrorCode::InvalidArgument);
+    }
+
+    #[test]
+    fn cmd_result_from_response_need_force() {
+        let resp = Response {
+            ok: false,
+            error: Some("port is protected".to_string()),
+            code: None,
+            need_force: true,
+            messages: vec![],
+            data: None,
+        };
+        let result = CmdResult::from_response(resp, 10);
+        assert!(!result.ok);
+        assert_eq!(result.error.as_ref().unwrap().code, ErrorCode::NeedForce);
+    }
+}

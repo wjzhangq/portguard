@@ -94,6 +94,7 @@ fn admin() -> Caller {
         uid: 0,
         user: "root".into(),
         level: Level::Admin,
+        remote: false,
     }
 }
 

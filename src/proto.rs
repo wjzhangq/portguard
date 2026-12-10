@@ -127,11 +127,63 @@ pub enum Level {
     Admin,
 }
 
+/// Machine-readable error class (protocol.md 2.2). pgctl ignores it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ErrorCode {
+    InvalidArgument,
+    NeedForce,
+    ProtectedPort,
+    NotManaged,
+    NotFound,
+    Unavailable,
+    RevisionMismatch,
+    NotSynced,
+    UnknownType,
+    UnknownCommand,
+    Internal,
+}
+
+/// An error carrying an [`ErrorCode`]. Display is the message only, so
+/// wrapping it does not change what pgctl prints.
+#[derive(Debug)]
+pub struct CodedError {
+    pub code: ErrorCode,
+    pub message: String,
+}
+
+impl std::fmt::Display for CodedError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for CodedError {}
+
+/// Build an `anyhow::Error` tagged with `code`.
+pub fn coded(code: ErrorCode, msg: impl std::fmt::Display) -> anyhow::Error {
+    anyhow::Error::new(CodedError {
+        code,
+        message: msg.to_string(),
+    })
+}
+
+/// The code of the first [`CodedError`] in `e`'s chain, `invalid_argument`
+/// when there is none (plain `bail!` sites are validation errors).
+pub fn code_of(e: &anyhow::Error) -> ErrorCode {
+    e.chain()
+        .find_map(|c| c.downcast_ref::<CodedError>())
+        .or_else(|| e.downcast_ref::<CodedError>())
+        .map_or(ErrorCode::InvalidArgument, |c| c.code)
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Response {
     pub ok: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<ErrorCode>,
     /// The command was refused only because it needs `--force`.
     #[serde(default)]
     pub need_force: bool,
@@ -256,6 +308,12 @@ impl Response {
         Self {
             error: Some(e.to_string()),
             ..Default::default()
+        }
+    }
+    pub fn err_code(code: ErrorCode, e: impl std::fmt::Display) -> Self {
+        Self {
+            code: Some(code),
+            ..Self::err(e)
         }
     }
 }

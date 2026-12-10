@@ -216,6 +216,9 @@ pub struct PortConfig {
     pub mac_only: bool,
     pub whitelist: Vec<Rule>,
     pub blacklist: Vec<Rule>,
+    /// Sampling configuration for monitor ports. None means use sample.rate.
+    /// This is set by remote sync; runtime overrides from pgctl take precedence.
+    pub sampling: Option<SampleCtl>,
 }
 
 /// Full configuration.
@@ -230,6 +233,45 @@ pub struct Config {
     pub gateway_macs: Vec<Mac>,
     pub sample: SampleConfig,
     pub ports: std::collections::BTreeMap<u16, PortConfig>,
+    /// Remote management server; `None` disables the remote client.
+    pub server: Option<ServerConfig>,
+}
+
+/// Sampling setting of one monitor port. `rate: None` uses `sample.rate`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SampleCtl {
+    pub enabled: bool,
+    pub rate: Option<u32>,
+}
+
+impl Default for SampleCtl {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            rate: None,
+        }
+    }
+}
+
+/// Remote management server connection settings.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ServerConfig {
+    /// `ws://` or `wss://` URL.
+    pub url: String,
+    /// Bearer token. Never logged: `Debug` redacts it.
+    pub token: String,
+    /// Skip TLS certificate verification (self-signed servers).
+    pub insecure: bool,
+}
+
+impl fmt::Debug for ServerConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ServerConfig")
+            .field("url", &self.url)
+            .field("token", &"<redacted>")
+            .field("insecure", &self.insecure)
+            .finish()
+    }
 }
 
 /// Sampling configuration.
@@ -271,6 +313,18 @@ mod tests {
         assert!(n.contains("10.0.0.200".parse().unwrap()));
         assert!("::1".parse::<Net>().is_err());
         assert!("10.0.0.0/33".parse::<Net>().is_err());
+    }
+
+    #[test]
+    fn server_debug_redacts_token() {
+        let s = ServerConfig {
+            url: "wss://x/ws".into(),
+            token: "sk_secret".into(),
+            insecure: false,
+        };
+        let d = format!("{s:?}");
+        assert!(!d.contains("sk_secret"), "{d}");
+        assert!(d.contains("redacted"), "{d}");
     }
 
     #[test]

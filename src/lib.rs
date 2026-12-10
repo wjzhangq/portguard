@@ -15,6 +15,7 @@ pub mod ops;
 pub mod plan;
 pub mod procfs;
 pub mod proto;
+pub mod remote;
 pub mod samples;
 pub mod state;
 pub mod types;

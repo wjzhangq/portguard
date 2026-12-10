@@ -14,7 +14,7 @@ use crate::procfs::{self, Protos};
 use crate::proto::*;
 use crate::samples::Samples;
 use crate::state::State;
-use crate::types::{Config, Mac, Mode, Net, PortConfig, Rule};
+use crate::types::{Config, Mac, Mode, Net, PortConfig, Rule, SampleCtl};
 
 /// System access the command logic needs besides the rule backend.
 pub trait Sys {
@@ -65,6 +65,8 @@ pub struct Caller {
     pub uid: u32,
     pub user: String,
     pub level: Level,
+    /// Remote (server) caller: sampling changes persist to config.yaml.
+    pub remote: bool,
 }
 
 /// (allowed, dropped, blacklisted)
@@ -93,12 +95,13 @@ fn stat_of(mode: Mode, c: ChainCounters) -> Stat {
 fn need_force(msg: String) -> Response {
     Response {
         need_force: true,
+        code: Some(ErrorCode::NeedForce),
         error: Some(msg),
         ..Default::default()
     }
 }
 
-fn target_of(r: &Rule) -> Target {
+pub(crate) fn target_of(r: &Rule) -> Target {
     match (r.ip, r.mac) {
         (Some(ip), _) => Target::Ip(ip),
         (_, Some(mac)) => Target::Mac(mac),
@@ -118,7 +121,7 @@ fn rows(list: &[Rule]) -> Vec<RuleRow> {
         .collect()
 }
 
-fn matches(t: &Target, c: &Conn, arp: &[(Ipv4Addr, Mac)]) -> bool {
+pub(crate) fn matches(t: &Target, c: &Conn, arp: &[(Ipv4Addr, Mac)]) -> bool {
     match t {
         Target::Ip(n) => n.contains(c.src),
         Target::Mac(m) => arp.iter().any(|(ip, mac)| *ip == c.src && mac == m),
@@ -128,11 +131,14 @@ fn matches(t: &Target, c: &Conn, arp: &[(Ipv4Addr, Mac)]) -> bool {
 fn find_rule(list: &[Rule], sel: &Selector) -> Result<usize> {
     match sel {
         Selector::Index(i) if (1..=list.len()).contains(i) => Ok(i - 1),
-        Selector::Index(i) => bail!("no rule #{i}, the list has {} rule(s)", list.len()),
+        Selector::Index(i) => Err(coded(
+            ErrorCode::NotFound,
+            format!("no rule #{i}, the list has {} rule(s)", list.len()),
+        )),
         Selector::Value(t) => list
             .iter()
             .position(|r| target_of(r) == *t)
-            .ok_or_else(|| anyhow!("no rule matches {}", show(t))),
+            .ok_or_else(|| coded(ErrorCode::NotFound, format!("no rule matches {}", show(t)))),
     }
 }
 
@@ -227,7 +233,7 @@ impl<B: Backend, S: Sys> Core<B, S> {
     /// counters read just before into the base. Folding happens even when
     /// `f` returns an error, so a failed save after a successful apply
     /// still keeps `pgctl stats` continuous.
-    fn guarded<T>(&mut self, f: impl FnOnce(&mut State<B>) -> Result<T>) -> Result<T> {
+    pub(crate) fn guarded<T>(&mut self, f: impl FnOnce(&mut State<B>) -> Result<T>) -> Result<T> {
         let before = self.state.backend.current().cloned();
         let snap = self.sys.counters().ok();
         let _ = self.state.take_cleared_counters();
@@ -249,13 +255,16 @@ impl<B: Backend, S: Sys> Core<B, S> {
 
     /// Periodic work (every 2 s): open ports, expired blacklist entries,
     /// gateway MACs, Docker subnets and sample pruning.
-    pub fn tick(&mut self) {
+    /// Returns the error when applying rules for changed listening ports failed.
+    pub fn tick(&mut self) -> Option<String> {
         let open = self.sys.listening();
         let ports: Vec<u16> = open.keys().copied().collect();
         self.open = open;
+        let mut failed = None;
         if ports != self.state.listening {
             if let Err(e) = self.guarded(|s| s.set_listening(ports)) {
                 tracing::error!("apply rules for changed listening ports: {e:#}");
+                failed = Some(format!("{e:#}"));
             }
         }
         let now = Utc::now();
@@ -288,6 +297,7 @@ impl<B: Backend, S: Sys> Core<B, S> {
         s.max_age = sc.max_age.into();
         s.ignored_nets = docker;
         s.prune(now);
+        failed
     }
 
     /// Re-read the config file; on error the current policy stays.
@@ -297,12 +307,12 @@ impl<B: Backend, S: Sys> Core<B, S> {
         Ok(w)
     }
 
-    fn gateways(&self) -> Vec<Mac> {
+    pub(crate) fn gateways(&self) -> Vec<Mac> {
         self.samples.lock().unwrap().gateways.clone()
     }
 
     /// Delete tracked connections to `port` that satisfy `pred`.
-    fn cut(&self, port: u16, pred: impl Fn(&Conn, &[(Ipv4Addr, Mac)]) -> bool) -> String {
+    pub(crate) fn cut(&self, port: u16, pred: impl Fn(&Conn, &[(Ipv4Addr, Mac)]) -> bool) -> String {
         let conns = match self.sys.conns() {
             Ok(c) => c,
             Err(e) => {
@@ -361,7 +371,7 @@ impl<B: Backend, S: Sys> Core<B, S> {
     fn dispatch(&mut self, who: &Caller, req: &Request) -> Response {
         match self.run(who, req) {
             Ok(r) => r,
-            Err(e) => Response::err(format!("{e:#}")),
+            Err(e) => Response::err_code(code_of(&e), format!("{e:#}")),
         }
     }
 
@@ -493,7 +503,10 @@ impl<B: Backend, S: Sys> Core<B, S> {
                     bail!("sampling only applies to monitor mode, port {port} is {mode}");
                 }
                 if let Some(why) = &self.sampling_error {
-                    bail!("sampling is unavailable: {why}");
+                    return Err(coded(
+                        ErrorCode::Unavailable,
+                        format!("sampling is unavailable: {why}"),
+                    ));
                 }
                 if !self
                     .state
@@ -501,16 +514,33 @@ impl<B: Backend, S: Sys> Core<B, S> {
                     .current()
                     .is_some_and(|p| p.ports.contains_key(&port))
                 {
-                    bail!("port {port} is not managed (not configured and not listening)");
+                    return Err(coded(
+                        ErrorCode::NotManaged,
+                        format!("port {port} is not managed (not configured and not listening)"),
+                    ));
                 }
-                let mut ctl = self.state.sampling.get(&port).copied().unwrap_or_default();
+                let mut ctl = self.sample_ctl(port);
                 match req {
                     Request::SampleEnable { .. } => ctl.enabled = true,
                     Request::SampleDisable { .. } => ctl.enabled = false,
                     Request::SampleRate { rate, .. } => ctl.rate = Some(*rate),
                     _ => unreachable!(),
                 }
-                self.guarded(|s| s.set_sampling(port, ctl))?;
+                if who.remote {
+                    self.guarded(|s| {
+                        let old = s.sampling.remove(&port);
+                        let r = s.commit(|c| {
+                            c.ports.entry(port).or_default().sampling = Some(ctl);
+                            Ok(())
+                        });
+                        if let (Err(_), Some(o)) = (&r, old) {
+                            s.sampling.insert(port, o);
+                        }
+                        r
+                    })?;
+                } else {
+                    self.guarded(|s| s.set_sampling(port, ctl))?;
+                }
                 Response::ok(None, vec![])
             }
         })
@@ -519,7 +549,10 @@ impl<B: Backend, S: Sys> Core<B, S> {
     fn set_mode(&mut self, port: u16, mode: Mode, force: bool, keep: bool) -> Result<Response> {
         let cfg = &self.state.config;
         if cfg.protected_ports.contains(&port) {
-            bail!("port {port} is protected and always uses allow mode");
+            return Err(coded(
+                ErrorCode::ProtectedPort,
+                format!("port {port} is protected and always uses allow mode"),
+            ));
         }
         let cur = cfg.port_mode(port);
         let pc = cfg.ports.get(&port).cloned().unwrap_or_default();
@@ -628,7 +661,7 @@ impl<B: Backend, S: Sys> Core<B, S> {
             }
         }
         if kind == ListKind::Blacklist && cfg.protected_ports.contains(&port) && !force {
-            let conns = self.sys.conns().map_err(|e| anyhow!("cannot check established connections to protected port {port} ({e:#}), use --force to skip"))?;
+            let conns = self.sys.conns().map_err(|e| coded(ErrorCode::Internal, format!("cannot check established connections to protected port {port} ({e:#}), use --force to skip")))?;
             let arp = self.sys.arp();
             let hit: Vec<String> = conns
                 .iter()
@@ -731,7 +764,17 @@ impl<B: Backend, S: Sys> Core<B, S> {
         Ok(Response::ok(None, msgs))
     }
 
-    fn managed(&self) -> Vec<u16> {
+    /// Effective sampling of a port: pgctl override, then config, then default.
+    fn sample_ctl(&self, port: u16) -> SampleCtl {
+        self.state
+            .sampling
+            .get(&port)
+            .copied()
+            .or_else(|| self.state.config.ports.get(&port).and_then(|p| p.sampling))
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn managed(&self) -> Vec<u16> {
         self.state
             .backend
             .current()
@@ -739,7 +782,7 @@ impl<B: Backend, S: Sys> Core<B, S> {
             .unwrap_or_default()
     }
 
-    fn ports(&self) -> Vec<PortRow> {
+    pub(crate) fn ports(&self) -> Vec<PortRow> {
         let cfg = &self.state.config;
         self.managed()
             .into_iter()
@@ -759,11 +802,14 @@ impl<B: Backend, S: Sys> Core<B, S> {
             .collect()
     }
 
-    fn stats(&self, port: Option<u16>) -> Result<Vec<StatRow>> {
+    pub(crate) fn stats(&self, port: Option<u16>) -> Result<Vec<StatRow>> {
         let live = self.sys.counters()?;
         let plan = self.state.backend.current().cloned().unwrap_or_default();
         if let Some(p) = port.filter(|p| !plan.ports.contains_key(p)) {
-            bail!("port {p} is not managed (not configured and not listening)");
+            return Err(coded(
+                ErrorCode::NotManaged,
+                format!("port {p} is not managed (not configured and not listening)"),
+            ));
         }
         Ok(plan
             .ports
@@ -783,7 +829,7 @@ impl<B: Backend, S: Sys> Core<B, S> {
             .collect())
     }
 
-    fn port_info(&self, port: u16) -> Result<PortInfo> {
+    pub(crate) fn port_info(&self, port: u16) -> Result<PortInfo> {
         if port == 0 {
             bail!("port must be in 1-65535");
         }
@@ -791,7 +837,7 @@ impl<B: Backend, S: Sys> Core<B, S> {
         let pc = cfg.ports.get(&port).cloned().unwrap_or_default();
         let mode = cfg.port_mode(port);
         let sampling = (mode == Mode::Monitor).then(|| {
-            let ctl = self.state.sampling.get(&port).copied().unwrap_or_default();
+            let ctl = self.sample_ctl(port);
             SampleState {
                 enabled: ctl.enabled,
                 rate: ctl.rate.unwrap_or(cfg.sample.rate),

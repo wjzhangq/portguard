@@ -640,3 +640,60 @@ docker0\tbad\t00000000\t0001\t0\t0\t0\t0000FFFF\t0\t0\t0\n";
         assert_eq!(parse_socket_link("/proc/123/fd/0"), None);
     }
 }
+
+/// A network interface: name, MAC (from /sys/class/net) and IPv4 addresses
+/// with prefix length (from getifaddrs). Loopback is skipped.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Iface {
+    pub name: String,
+    pub mac: Option<Mac>,
+    pub ipv4: Vec<String>,
+}
+
+pub fn interfaces() -> Vec<Iface> {
+    let mut out: BTreeMap<String, Iface> = BTreeMap::new();
+    if let Ok(rd) = fs::read_dir("/sys/class/net") {
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if name == "lo" {
+                continue;
+            }
+            let mac = fs::read_to_string(e.path().join("address"))
+                .ok()
+                .and_then(|s| s.trim().parse::<Mac>().ok())
+                .filter(|m| m.0 != [0; 6]);
+            out.insert(name.clone(), Iface { name, mac, ipv4: vec![] });
+        }
+    }
+    let mut ifap: *mut libc::ifaddrs = std::ptr::null_mut();
+    // SAFETY: getifaddrs fills ifap with a list we free below with freeifaddrs.
+    if unsafe { libc::getifaddrs(&mut ifap) } == 0 {
+        let mut p = ifap;
+        while !p.is_null() {
+            // SAFETY: p is a valid node of the list returned by getifaddrs.
+            let ifa = unsafe { &*p };
+            p = ifa.ifa_next;
+            if ifa.ifa_addr.is_null() || ifa.ifa_netmask.is_null() {
+                continue;
+            }
+            // SAFETY: ifa_addr is non-null and points to a sockaddr.
+            if i32::from(unsafe { (*ifa.ifa_addr).sa_family }) != libc::AF_INET {
+                continue;
+            }
+            // SAFETY: AF_INET addresses are sockaddr_in; ifa_name is a C string.
+            let (addr, mask, name) = unsafe {
+                let a = &*(ifa.ifa_addr as *const libc::sockaddr_in);
+                let m = &*(ifa.ifa_netmask as *const libc::sockaddr_in);
+                let n = std::ffi::CStr::from_ptr(ifa.ifa_name).to_string_lossy().into_owned();
+                (a.sin_addr.s_addr, m.sin_addr.s_addr, n)
+            };
+            if let Some(i) = out.get_mut(&name) {
+                let ip = Ipv4Addr::from(u32::from_be(addr));
+                i.ipv4.push(format!("{ip}/{}", u32::from_be(mask).count_ones()));
+            }
+        }
+        // SAFETY: ifap came from a successful getifaddrs.
+        unsafe { libc::freeifaddrs(ifap) };
+    }
+    out.into_values().collect()
+}

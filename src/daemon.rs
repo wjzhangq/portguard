@@ -22,6 +22,8 @@ use crate::ops::{Caller, Core, RealSys};
 use crate::plan::DEFAULT_NFLOG_GROUP;
 use crate::procfs;
 use crate::proto::{Level, Request, Response, MAX_REQUEST};
+use crate::remote::link::{self, Remote, SharedLink};
+use crate::remote::store::DEFAULT_DIR;
 use crate::samples::Samples;
 use crate::state::State;
 
@@ -32,7 +34,9 @@ const NFLOG_GROUPS: u16 = 100;
 const MAX_CONNS_PER_UID: usize = 4;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 
-type Shared = Arc<Mutex<Core<NftBackend, RealSys>>>;
+pub(crate) type Shared = Arc<Mutex<Core<NftBackend, RealSys>>>;
+/// Overrides the remote state directory (default /var/lib/portguard).
+const STATE_DIR_ENV: &str = "PORTGUARD_STATE_DIR";
 
 fn init_logging(level: &str) {
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
@@ -95,8 +99,11 @@ async fn serve(path: PathBuf) -> Result<()> {
     let core: Shared = Arc::new(Mutex::new(c));
     core.lock().unwrap().tick();
     if let Some((l, _)) = nflog {
-        start_nflog(l, samples);
+        start_nflog(l, samples, core.clone());
     }
+    let dir = std::env::var_os(STATE_DIR_ENV).map_or_else(|| PathBuf::from(DEFAULT_DIR), PathBuf::from);
+    let mut remote = Remote::new(core.clone(), dir);
+    remote.sync_server().await;
 
     let result = async {
         let listener = bind_socket(&socket)?;
@@ -111,10 +118,11 @@ async fn serve(path: PathBuf) -> Result<()> {
                 .map_or(0, |p| p.ports.len()),
             socket.display()
         );
-        main_loop(core.clone(), listener).await
+        main_loop(core.clone(), listener, &mut remote).await
     }
     .await;
 
+    remote.stop("daemon exiting").await;
     let _ = std::fs::remove_file(&socket);
     // Normal exit removes the table (PRD 7.1). After a crash it stays in place.
     let mut c = core.lock().unwrap();
@@ -125,7 +133,7 @@ async fn serve(path: PathBuf) -> Result<()> {
     result
 }
 
-fn start_nflog(listener: nflog::Listener, samples: Arc<Mutex<Samples>>) {
+fn start_nflog(listener: nflog::Listener, samples: Arc<Mutex<Samples>>, core: Shared) {
     std::thread::Builder::new()
         .name("nflog".into())
         .spawn(move || loop {
@@ -137,6 +145,7 @@ fn start_nflog(listener: nflog::Listener, samples: Arc<Mutex<Samples>>) {
                 }
                 Err(e) => {
                     tracing::error!("sampling stopped: {e:#}");
+                    core.lock().unwrap().sampling_error = Some(format!("sampling stopped: {e:#}"));
                     return;
                 }
             }
@@ -204,7 +213,7 @@ pub fn lock_pid_file(path: &Path) -> Result<std::fs::File> {
 
 /// Run blocking work (netlink, file I/O) that needs the Core lock off the
 /// async workers. NSS auth runs outside this helper so it does not hold the lock.
-async fn with_core<T: Send + 'static>(
+pub(crate) async fn with_core<T: Send + 'static>(
     core: &Shared,
     f: impl FnOnce(&mut Core<NftBackend, RealSys>) -> T + Send + 'static,
 ) -> T {
@@ -214,7 +223,7 @@ async fn with_core<T: Send + 'static>(
         .expect("core task panicked")
 }
 
-async fn main_loop(core: Shared, listener: UnixListener) -> Result<()> {
+async fn main_loop(core: Shared, listener: UnixListener, remote: &mut Remote<NftBackend, RealSys>) -> Result<()> {
     let mut term = signal(SignalKind::terminate())?;
     let mut int = signal(SignalKind::interrupt())?;
     let mut hup = signal(SignalKind::hangup())?;
@@ -227,12 +236,25 @@ async fn main_loop(core: Shared, listener: UnixListener) -> Result<()> {
             _ = term.recv() => { tracing::info!("SIGTERM received"); return Ok(()) }
             _ = int.recv() => { tracing::info!("SIGINT received"); return Ok(()) }
             _ = hup.recv() => {
-                match with_core(&core, |c| c.reload()).await {
+                let l = remote.link.clone();
+                let r = with_core(&core, move |c| {
+                    let r = c.reload();
+                    if r.is_ok() {
+                        link::record_reload(&l, c);
+                    }
+                    r
+                })
+                .await;
+                match r {
                     Ok(w) => { w.iter().for_each(|w| tracing::warn!("{w}")); tracing::info!("config reloaded (SIGHUP)") }
                     Err(e) => tracing::error!("reload failed, current policy kept: {e:#}"),
                 }
+                remote.sync_server().await;
             }
-            _ = tick.tick() => { with_core(&core, |c| c.tick()).await; }
+            _ = tick.tick() => {
+                let failed = with_core(&core, |c| c.tick()).await;
+                remote.after_tick(failed).await;
+            }
             r = listener.accept() => {
                 let (stream, _) = match r {
                     Ok(s) => s,
@@ -242,10 +264,10 @@ async fn main_loop(core: Shared, listener: UnixListener) -> Result<()> {
                     tracing::warn!("too many connections, dropping one");
                     continue;
                 };
-                let (core, per_uid) = (core.clone(), per_uid.clone());
+                let (core, per_uid, link) = (core.clone(), per_uid.clone(), remote.link.clone());
                 tokio::spawn(async move {
                     let _permit = permit;
-                    if let Err(e) = client(core, per_uid, stream).await {
+                    if let Err(e) = client(core, per_uid, link, stream).await {
                         tracing::debug!("client: {e:#}");
                     }
                 });
@@ -279,6 +301,7 @@ async fn reply(stream: &mut UnixStream, r: &Response) -> Result<()> {
 async fn client(
     core: Shared,
     per_uid: Arc<Mutex<HashMap<u32, usize>>>,
+    link: SharedLink,
     mut stream: UnixStream,
 ) -> Result<()> {
     let uid = stream.peer_cred()?.uid();
@@ -352,7 +375,9 @@ async fn client(
             if c.state.config.read_group != rg || c.state.config.admin_group != ag {
                 continue;
             }
-            return c.handle(&Caller { uid, user, level }, req);
+            let resp = c.handle(&Caller { uid, user: user.clone(), level, remote: false }, req.clone());
+            link::record(&link, &c, &user, &req, &resp);
+            return resp;
         }
         Response::err("permission check raced with config reload, retry")
     })

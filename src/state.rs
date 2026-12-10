@@ -10,6 +10,8 @@ use std::path::PathBuf;
 use crate::backend::Backend;
 use crate::config;
 use crate::plan::Plan;
+use crate::proto::{coded, ErrorCode};
+pub use crate::types::SampleCtl;
 use crate::types::Config;
 
 pub struct State<B: Backend> {
@@ -35,23 +37,11 @@ fn has_expired(warnings: &[String]) -> bool {
     warnings.iter().any(|w| w.contains(config::EXPIRED_WARNING))
 }
 
-/// Sampling override of one monitor port. `rate: None` uses `sample.rate`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SampleCtl {
-    pub enabled: bool,
-    pub rate: Option<u32>,
-}
-
-impl Default for SampleCtl {
-    fn default() -> Self {
-        Self {
-            enabled: true,
-            rate: None,
-        }
-    }
-}
-
 /// Plan for `cfg` with the NFLOG group and sampling overrides applied.
+/// Precedence (highest wins):
+///   1. Runtime sampling overrides (State.sampling from pgctl)
+///   2. Config per-port sampling (PortConfig.sampling)
+///   3. Global sample.rate from Config.sample
 pub fn build_plan(
     cfg: &Config,
     listening: &[u16],
@@ -66,7 +56,12 @@ pub fn build_plan(
     };
     plan.nflog_group = group;
     for (port, pp) in plan.ports.iter_mut() {
-        if let (Some(rate), Some(ctl)) = (pp.sample, sampling.get(port)) {
+        // Only monitor ports carry a base rate (cfg.sample.rate).
+        let Some(rate) = pp.sample else { continue };
+        let ctl = sampling
+            .get(port)
+            .or_else(|| cfg.ports.get(port).and_then(|p| p.sampling.as_ref()));
+        if let Some(ctl) = ctl {
             pp.sample = ctl.enabled.then(|| ctl.rate.unwrap_or(rate));
         }
     }
@@ -113,7 +108,10 @@ impl<B: Backend> State<B> {
     }
 
     fn apply_plan(&mut self, plan: &Plan, now: chrono::DateTime<Utc>) -> Result<()> {
-        let outcome = self.backend.apply(plan, now)?;
+        let outcome = self
+            .backend
+            .apply(plan, now)
+            .map_err(|e| coded(ErrorCode::Internal, format!("{e:#}")))?;
         self.cleared_counters |= outcome.counters_cleared;
         Ok(())
     }
@@ -130,7 +128,9 @@ impl<B: Backend> State<B> {
         let plan = build_plan(&new, &self.listening, self.nflog_group, &self.sampling, now)?;
         let old = self.backend.current().cloned();
         self.apply_plan(&plan, now)?;
-        match config::save(&self.path, &new, Some(&self.sha256)) {
+        let saved = config::save(&self.path, &new, Some(&self.sha256))
+            .map_err(|e| coded(ErrorCode::Internal, format!("{e:#}")));
+        match saved {
             Ok(sha) => {
                 self.config = new;
                 self.sha256 = sha;
@@ -197,5 +197,48 @@ impl<B: Backend> State<B> {
         self.apply_plan(&plan, now)?;
         self.sampling = sampling;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn now() -> chrono::DateTime<Utc> {
+        "2026-12-09T00:00:00Z".parse().unwrap()
+    }
+
+    #[test]
+    fn sampling_precedence() {
+        let yaml = r#"
+sample: { rate: 5 }
+ports:
+  80: { mode: monitor }
+  81: { mode: monitor, sampling: { enabled: false } }
+  82: { mode: monitor, sampling: { rate: 50 } }
+  83: { mode: allow }
+"#;
+        let (cfg, _) = config::parse(yaml, now()).unwrap();
+        let none = BTreeMap::new();
+        let p = build_plan(&cfg, &[], Some(100), &none, now()).unwrap();
+        assert_eq!(p.ports[&80].sample, Some(5));
+        assert_eq!(p.ports[&81].sample, None);
+        assert_eq!(p.ports[&82].sample, Some(50));
+        assert_eq!(p.ports[&83].sample, None);
+
+        // Runtime overrides win over config sampling.
+        let mut rt = BTreeMap::new();
+        rt.insert(81, SampleCtl { enabled: true, rate: None });
+        rt.insert(82, SampleCtl { enabled: false, rate: None });
+        rt.insert(83, SampleCtl { enabled: true, rate: Some(1) });
+        let p = build_plan(&cfg, &[], Some(100), &rt, now()).unwrap();
+        assert_eq!(p.ports[&81].sample, Some(5));
+        assert_eq!(p.ports[&82].sample, None);
+        // Non-monitor ports are never sampled.
+        assert_eq!(p.ports[&83].sample, None);
+
+        // No NFLOG group: nothing is sampled.
+        let p = build_plan(&cfg, &[], None, &none, now()).unwrap();
+        assert!(p.ports.values().all(|pp| pp.sample.is_none()));
     }
 }
