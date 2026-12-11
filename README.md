@@ -172,6 +172,8 @@ sample:
   max_sources_per_port: 1000
   max_age: 7d
   rate: 100
+server:                         # 远程管理服务端（可选），不配置则不连接
+  url: wss://pg.example.com/ws
 
 ports:
   22:
@@ -201,6 +203,8 @@ ports:
 - 手工编辑后执行 `pgctl reload` 生效；校验失败时保留当前策略。
 - 守护进程写回配置时会丢弃 YAML 注释，说明文字请写在 `comment` 字段。
 - 文件被手工修改但未 reload 时，守护进程拒绝写回，避免覆盖手工修改。
+- `server` 段只能在本地配置，服务端无法修改。`url` 必须以 `wss://` 或 `ws://` 开头，`ws://` 仅用于测试；自签名证书的服务端可加 `insecure: true` 跳过证书校验。
+- 客户端不携带凭据，服务端按连接网卡的 MAC 识别机器，新机器需管理员批准。远程升级的下载地址必须与 `server.url` 同一主机。配置了 `server` 时配置文件以 0600 权限写回。协议详见 [protocol.md](protocol.md)。
 - 字段与校验规则详见 [prd.md](prd.md) 第 3 节。
 
 ## pgctl 命令
