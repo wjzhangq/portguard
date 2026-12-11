@@ -31,7 +31,7 @@ const SELFTEST_TIMEOUT: Duration = Duration::from_secs(10);
 const CONFIRM_SECS: i64 = 120;
 const MAX_STARTS: u32 = 3;
 /// Version of the running binary.
-pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const VERSION: &str = env!("PORTGUARD_VERSION");
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

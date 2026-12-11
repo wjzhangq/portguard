@@ -119,7 +119,7 @@ async fn serve(path: PathBuf, upgrade: Arc<upgrade::Upgrade>) -> Result<i32> {
         let listener = bind_socket(&socket)?;
         tracing::info!(
             "portguard {} started, managing {} port(s), socket {}",
-            env!("CARGO_PKG_VERSION"),
+            env!("PORTGUARD_VERSION"),
             core.lock()
                 .unwrap()
                 .state

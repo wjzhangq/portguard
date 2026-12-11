@@ -357,7 +357,7 @@ where
                 mac,
                 ssh_last_seq,
                 protocol: msg::PROTOCOL,
-                agent_version: env!("CARGO_PKG_VERSION").to_string(),
+                agent_version: env!("PORTGUARD_VERSION").to_string(),
                 hostname: read_trim("/proc/sys/kernel/hostname"),
                 client_ip,
                 interfaces,

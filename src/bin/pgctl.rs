@@ -10,7 +10,7 @@ use portguard::proto::*;
 use portguard::types::{Mac, Mode, Net};
 
 #[derive(Parser)]
-#[command(name = "pgctl", version, about = "portguard control tool")]
+#[command(name = "pgctl", version = env!("PORTGUARD_VERSION"), about = "portguard control tool")]
 struct Cli {
     /// Daemon socket
     #[arg(long, default_value = "/run/portguard/portguard.sock")]

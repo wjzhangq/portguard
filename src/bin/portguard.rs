@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 #[derive(Parser)]
-#[command(name = "portguard", version, about = "portguard daemon")]
+#[command(name = "portguard", version = env!("PORTGUARD_VERSION"), about = "portguard daemon")]
 struct Cli {
     #[command(subcommand)]
     cmd: Option<Cmd>,
@@ -47,7 +47,7 @@ enum Cmd {
 
 fn main() -> Result<()> {
     match Cli::parse().cmd {
-        None => println!("portguard {}", env!("CARGO_PKG_VERSION")),
+        None => println!("portguard {}", env!("PORTGUARD_VERSION")),
         Some(Cmd::Run { config }) => run(&config)?,
         Some(Cmd::InitConfig { config, force }) => {
             install::write_file(&config, DEFAULT_CONFIG, 0o600, force)?;
