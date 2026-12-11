@@ -7,7 +7,7 @@
 
 use super::msg::{Policy, PolicyPort, PolicyRule, PolicySample, PolicySampling};
 use crate::backend::Backend;
-use crate::ops::{matches, target_of, Core, Sys};
+use crate::ops::{any_match, Core, Sys};
 use crate::proto::{coded, ErrorCode};
 use crate::types::{Config, Mac, Mode, PortConfig, Rule, SampleCtl};
 use anyhow::Result;
@@ -68,6 +68,13 @@ fn to_policy_sampling(s: SampleCtl) -> PolicySampling {
     }
 }
 
+fn to_sample_ctl(s: PolicySampling) -> SampleCtl {
+    SampleCtl {
+        enabled: s.enabled,
+        rate: s.rate,
+    }
+}
+
 fn to_policy_rule(r: &Rule) -> PolicyRule {
     PolicyRule {
         ip: r.ip,
@@ -114,13 +121,13 @@ fn check_list(port: u16, kind: &str, list: &[PolicyRule], gw: &BTreeSet<Mac>) ->
 }
 
 /// Effective policy of one port, used to find ports whose policy changed.
-fn effective(c: &Config, port: u16) -> (Mode, bool, Vec<Rule>, Vec<Rule>) {
+fn effective(c: &Config, port: u16) -> (Mode, bool, &[Rule], &[Rule]) {
     let pc = c.ports.get(&port);
     (
         c.port_mode(port),
         pc.is_some_and(|p| p.mac_only),
-        pc.map(|p| p.whitelist.clone()).unwrap_or_default(),
-        pc.map(|p| p.blacklist.clone()).unwrap_or_default(),
+        pc.map_or(&[][..], |p| &p.whitelist),
+        pc.map_or(&[][..], |p| &p.blacklist),
     )
 }
 
@@ -141,13 +148,14 @@ pub fn apply_sync<B: Backend, S: Sys>(
         check_list(p.port, "whitelist", &p.whitelist, &gw)?;
         check_list(p.port, "blacklist", &p.blacklist, &gw)?;
     }
-    let max_age: humantime::Duration = policy
-        .sample
-        .max_age
-        .parse()
-        .map_err(|e| invalid(format!("invalid sample.max_age {:?}: {e}", policy.sample.max_age)))?;
+    let max_age: humantime::Duration = policy.sample.max_age.parse().map_err(|e| {
+        invalid(format!(
+            "invalid sample.max_age {:?}: {e}",
+            policy.sample.max_age
+        ))
+    })?;
 
-    let old = core.state.config.clone();
+    let old = (!keep_established).then(|| core.state.config.clone());
     let ports: BTreeMap<u16, PortConfig> = policy
         .ports
         .iter()
@@ -157,17 +165,23 @@ pub fn apply_sync<B: Backend, S: Sys>(
                 mac_only: p.mac_only,
                 whitelist: p.whitelist.iter().map(to_rule).collect(),
                 blacklist: p.blacklist.iter().map(to_rule).collect(),
-                sampling: p.sampling.map(|s| SampleCtl { enabled: s.enabled, rate: s.rate }),
+                sampling: p.sampling.map(to_sample_ctl),
             };
             (p.port, pc)
         })
         .collect();
-    let synced: Vec<u16> = ports.iter().filter(|(_, p)| p.sampling.is_some()).map(|(k, _)| *k).collect();
+    let synced: Vec<u16> = ports
+        .iter()
+        .filter(|(_, p)| p.sampling.is_some())
+        .map(|(k, _)| *k)
+        .collect();
 
     let warnings = core.guarded(|s| {
         // Sampling from sync replaces pgctl runtime overrides on those ports.
-        let backup: Vec<(u16, SampleCtl)> =
-            synced.iter().filter_map(|p| s.sampling.remove(p).map(|c| (*p, c))).collect();
+        let backup: Vec<(u16, SampleCtl)> = synced
+            .iter()
+            .filter_map(|p| s.sampling.remove(p).map(|c| (*p, c)))
+            .collect();
         let r = s.commit(|c| {
             c.default_mode = policy.default_mode;
             c.gateway_macs = policy.gateway_macs.clone();
@@ -184,7 +198,8 @@ pub fn apply_sync<B: Backend, S: Sys>(
     })?;
 
     let mut msgs = Vec::new();
-    if !keep_established {
+    if let Some(old) = old {
+        // `cut` needs `&mut core`, so compare against a snapshot of the new config.
         let new = core.state.config.clone();
         let mut all: BTreeSet<u16> = old.ports.keys().chain(new.ports.keys()).copied().collect();
         all.extend(core.state.listening.iter().copied());
@@ -195,9 +210,9 @@ pub fn apply_sync<B: Backend, S: Sys>(
             }
             let (mode, _, wl, bl) = eff;
             let m = if mode == Mode::Deny {
-                core.cut(port, |c, arp| !wl.iter().any(|r| matches(&target_of(r), c, arp)))
+                core.cut(port, |c, arp| !any_match(wl, c, arp))
             } else {
-                core.cut(port, |c, arp| bl.iter().any(|r| matches(&target_of(r), c, arp)))
+                core.cut(port, |c, arp| any_match(bl, c, arp))
             };
             msgs.push(format!("port {port}: {m}"));
         }
@@ -230,7 +245,13 @@ mod tests {
 
     impl Sys for FakeSys {
         fn listening(&self) -> BTreeMap<u16, Protos> {
-            BTreeMap::from([(80, Protos { tcp: true, udp: false })])
+            BTreeMap::from([(
+                80,
+                Protos {
+                    tcp: true,
+                    udp: false,
+                },
+            )])
         }
         fn conns(&self) -> Result<Vec<Conn>> {
             Ok(self.conns.clone())
@@ -278,18 +299,34 @@ mod tests {
     }
 
     fn rule_ip(s: &str) -> PolicyRule {
-        PolicyRule { ip: Some(s.parse().unwrap()), mac: None, comment: None, expires_at: None }
+        PolicyRule {
+            ip: Some(s.parse().unwrap()),
+            mac: None,
+            comment: None,
+            expires_at: None,
+        }
     }
 
     fn port(port: u16, mode: Mode, whitelist: Vec<PolicyRule>) -> PolicyPort {
-        PolicyPort { port, mode: Some(mode), mac_only: false, whitelist, blacklist: vec![], sampling: None }
+        PolicyPort {
+            port,
+            mode: Some(mode),
+            mac_only: false,
+            whitelist,
+            blacklist: vec![],
+            sampling: None,
+        }
     }
 
     fn policy(ports: Vec<PolicyPort>) -> Policy {
         Policy {
             default_mode: Mode::Allow,
             gateway_macs: vec![],
-            sample: PolicySample { max_sources_per_port: 500, max_age: "1day".into(), rate: 50 },
+            sample: PolicySample {
+                max_sources_per_port: 500,
+                max_age: "1day".into(),
+                rate: 50,
+            },
             ports,
         }
     }
@@ -301,9 +338,21 @@ mod tests {
         assert_eq!(p.default_mode, Mode::Monitor);
         assert_eq!(p.ports.len(), 1);
         assert_eq!(p.ports[0].whitelist, vec![rule_ip("10.0.0.1")]);
-        let over = BTreeMap::from([(9000, SampleCtl { enabled: false, rate: None })]);
+        let over = BTreeMap::from([(
+            9000,
+            SampleCtl {
+                enabled: false,
+                rate: None,
+            },
+        )]);
         let p = policy_of(&core.state.config, &over);
-        let s = p.ports.iter().find(|x| x.port == 9000).unwrap().sampling.unwrap();
+        let s = p
+            .ports
+            .iter()
+            .find(|x| x.port == 9000)
+            .unwrap()
+            .sampling
+            .unwrap();
         assert!(!s.enabled);
     }
 
@@ -311,7 +360,11 @@ mod tests {
     fn sync_replaces_policy_keeps_local_fields() {
         let (_d, mut core) = setup(FakeSys::default());
         let socket = core.state.config.socket.clone();
-        let p = policy(vec![port(8080, Mode::Deny, vec![rule_ip("192.168.1.0/24")])]);
+        let p = policy(vec![port(
+            8080,
+            Mode::Deny,
+            vec![rule_ip("192.168.1.0/24")],
+        )]);
         let (w, _) = apply_sync(&mut core, p.clone(), true).unwrap();
         assert!(w.is_empty(), "{w:?}");
         let c = &core.state.config;
@@ -325,7 +378,8 @@ mod tests {
     #[test]
     fn protected_port_deny_reset_to_allow() {
         let (_d, mut core) = setup(FakeSys::default());
-        let (w, _) = apply_sync(&mut core, policy(vec![port(22, Mode::Deny, vec![])]), true).unwrap();
+        let (w, _) =
+            apply_sync(&mut core, policy(vec![port(22, Mode::Deny, vec![])]), true).unwrap();
         assert!(w.iter().any(|x| x.contains("reset to allow")), "{w:?}");
         assert_eq!(core.state.config.port_mode(22), Mode::Allow);
     }
@@ -334,7 +388,12 @@ mod tests {
     fn rejects_gateway_mac_and_keeps_old() {
         let (_d, mut core) = setup(FakeSys::default());
         let mut pp = port(8080, Mode::Deny, vec![]);
-        pp.whitelist.push(PolicyRule { ip: None, mac: Some(GW), comment: None, expires_at: None });
+        pp.whitelist.push(PolicyRule {
+            ip: None,
+            mac: Some(GW),
+            comment: None,
+            expires_at: None,
+        });
         let e = apply_sync(&mut core, policy(vec![pp]), true).unwrap_err();
         assert!(e.to_string().contains("gateway MAC"), "{e}");
         assert!(core.state.config.ports.contains_key(&3306));
@@ -345,9 +404,15 @@ mod tests {
         let (_d, mut core) = setup(FakeSys::default());
         let mut r = rule_ip("10.0.0.2");
         r.comment = Some("x".repeat(MAX_COMMENT + 1));
-        let e = apply_sync(&mut core, policy(vec![port(8080, Mode::Deny, vec![r])]), true);
+        let e = apply_sync(
+            &mut core,
+            policy(vec![port(8080, Mode::Deny, vec![r])]),
+            true,
+        );
         assert!(e.unwrap_err().to_string().contains("comment longer"));
-        let many = (0..=MAX_RULES as u32).map(|i| rule_ip(&Ipv4Addr::from(0x0a00_0000 + i).to_string())).collect();
+        let many = (0..=MAX_RULES as u32)
+            .map(|i| rule_ip(&Ipv4Addr::from(0x0a00_0000 + i).to_string()))
+            .collect();
         let e = apply_sync(&mut core, policy(vec![port(8080, Mode::Deny, many)]), true);
         assert!(e.unwrap_err().to_string().contains("at most"));
         assert_eq!(core.state.config.default_mode, Mode::Monitor);
@@ -357,7 +422,11 @@ mod tests {
     fn backend_failure_keeps_old_policy() {
         let (_d, mut core) = setup(FakeSys::default());
         core.state.backend.fail = true;
-        let r = apply_sync(&mut core, policy(vec![port(8080, Mode::Deny, vec![])]), true);
+        let r = apply_sync(
+            &mut core,
+            policy(vec![port(8080, Mode::Deny, vec![])]),
+            true,
+        );
         assert!(r.is_err());
         assert_eq!(core.state.config.default_mode, Mode::Monitor);
         assert!(core.state.config.ports.contains_key(&3306));
@@ -372,7 +441,10 @@ mod tests {
         let p = policy(vec![port(80, Mode::Deny, vec![rule_ip("10.0.0.9")])]);
         let (_d, mut core) = setup(sys());
         let (_, m) = apply_sync(&mut core, p.clone(), false).unwrap();
-        assert!(m.contains(&"port 80: closed 1 established connection(s)".to_string()), "{m:?}");
+        assert!(
+            m.contains(&"port 80: closed 1 established connection(s)".to_string()),
+            "{m:?}"
+        );
         let killed = core.sys.killed.borrow();
         assert_eq!(killed.len(), 1);
         assert_eq!(killed[0].src, Ipv4Addr::new(192, 168, 1, 5));

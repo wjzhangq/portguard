@@ -128,6 +128,11 @@ pub(crate) fn matches(t: &Target, c: &Conn, arp: &[(Ipv4Addr, Mac)]) -> bool {
     }
 }
 
+/// Whether any rule in `list` matches the connection.
+pub(crate) fn any_match(list: &[Rule], c: &Conn, arp: &[(Ipv4Addr, Mac)]) -> bool {
+    list.iter().any(|r| matches(&target_of(r), c, arp))
+}
+
 fn find_rule(list: &[Rule], sel: &Selector) -> Result<usize> {
     match sel {
         Selector::Index(i) if (1..=list.len()).contains(i) => Ok(i - 1),
@@ -603,9 +608,7 @@ impl<B: Backend, S: Sys> Core<B, S> {
         msgs.push(format!("port {port}: {cur} -> {mode}"));
         if mode == Mode::Deny && cur != Mode::Deny && !keep {
             let wl = self.state.config.ports[&port].whitelist.clone();
-            msgs.push(self.cut(port, |c, arp| {
-                !wl.iter().any(|r| matches(&target_of(r), c, arp))
-            }));
+            msgs.push(self.cut(port, |c, arp| !any_match(&wl, c, arp)));
         }
         Ok(Response::ok(None, msgs))
     }
@@ -762,7 +765,7 @@ impl<B: Backend, S: Sys> Core<B, S> {
                 .map(|p| p.whitelist.clone())
                 .unwrap_or_default();
             msgs.push(self.cut(port, |c, arp| {
-                matches(&gone, c, arp) && !left.iter().any(|r| matches(&target_of(r), c, arp))
+                matches(&gone, c, arp) && !any_match(&left, c, arp)
             }));
         }
         Ok(Response::ok(None, msgs))

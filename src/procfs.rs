@@ -662,7 +662,14 @@ pub fn interfaces() -> Vec<Iface> {
                 .ok()
                 .and_then(|s| s.trim().parse::<Mac>().ok())
                 .filter(|m| m.0 != [0; 6]);
-            out.insert(name.clone(), Iface { name, mac, ipv4: vec![] });
+            out.insert(
+                name.clone(),
+                Iface {
+                    name,
+                    mac,
+                    ipv4: vec![],
+                },
+            );
         }
     }
     let mut ifap: *mut libc::ifaddrs = std::ptr::null_mut();
@@ -684,12 +691,15 @@ pub fn interfaces() -> Vec<Iface> {
             let (addr, mask, name) = unsafe {
                 let a = &*(ifa.ifa_addr as *const libc::sockaddr_in);
                 let m = &*(ifa.ifa_netmask as *const libc::sockaddr_in);
-                let n = std::ffi::CStr::from_ptr(ifa.ifa_name).to_string_lossy().into_owned();
+                let n = std::ffi::CStr::from_ptr(ifa.ifa_name)
+                    .to_string_lossy()
+                    .into_owned();
                 (a.sin_addr.s_addr, m.sin_addr.s_addr, n)
             };
             if let Some(i) = out.get_mut(&name) {
                 let ip = Ipv4Addr::from(u32::from_be(addr));
-                i.ipv4.push(format!("{ip}/{}", u32::from_be(mask).count_ones()));
+                i.ipv4
+                    .push(format!("{ip}/{}", u32::from_be(mask).count_ones()));
             }
         }
         // SAFETY: ifap came from a successful getifaddrs.

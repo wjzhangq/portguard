@@ -11,8 +11,8 @@ use crate::backend::Backend;
 use crate::config;
 use crate::plan::Plan;
 use crate::proto::{coded, ErrorCode};
-pub use crate::types::SampleCtl;
 use crate::types::Config;
+pub use crate::types::SampleCtl;
 
 pub struct State<B: Backend> {
     pub path: PathBuf,
@@ -228,9 +228,27 @@ ports:
 
         // Runtime overrides win over config sampling.
         let mut rt = BTreeMap::new();
-        rt.insert(81, SampleCtl { enabled: true, rate: None });
-        rt.insert(82, SampleCtl { enabled: false, rate: None });
-        rt.insert(83, SampleCtl { enabled: true, rate: Some(1) });
+        rt.insert(
+            81,
+            SampleCtl {
+                enabled: true,
+                rate: None,
+            },
+        );
+        rt.insert(
+            82,
+            SampleCtl {
+                enabled: false,
+                rate: None,
+            },
+        );
+        rt.insert(
+            83,
+            SampleCtl {
+                enabled: true,
+                rate: Some(1),
+            },
+        );
         let p = build_plan(&cfg, &[], Some(100), &rt, now()).unwrap();
         assert_eq!(p.ports[&81].sample, Some(5));
         assert_eq!(p.ports[&82].sample, None);
