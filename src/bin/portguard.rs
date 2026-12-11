@@ -46,6 +46,11 @@ enum Cmd {
 }
 
 fn main() -> Result<()> {
+    // Both ring and aws-lc-rs may end up enabled through dependencies, in which
+    // case rustls cannot pick a process-level provider on its own and panics.
+    // Errors only if a provider is already installed, which is fine.
+    #[allow(deprecated)]
+    let _ = rustls::crypto::ring::default_provider().install_default();
     match Cli::parse().cmd {
         None => println!("portguard {}", env!("PORTGUARD_VERSION")),
         Some(Cmd::Run { config }) => run(&config)?,
