@@ -378,6 +378,9 @@ where
                     procs_report: true,
                     ssh_audit: ssh.is_ok(),
                     ssh_audit_unavailable: ssh.as_ref().err().cloned(),
+                    access_events: c.sampling_error.is_none()
+                        && c.state.nflog_group.is_some()
+                        && c.state.config.sample.access_rate > 0,
                     upgrade: up_ok,
                     upgrade_unavailable: up_why,
                 },
@@ -929,6 +932,30 @@ where
         }
     }
 
+    /// Drain sampled access events (protocol.md 7.6) and send them in
+    /// chunks; `dropped` goes in the first chunk only. No ack: events
+    /// lost on a failed send are not resent.
+    async fn access_events(&mut self) -> Result<()> {
+        let access = self.core.lock().unwrap().access.clone();
+        let (mut dropped, events) = blocking(move || access.lock().unwrap().take()).await;
+        if events.is_empty() && dropped == 0 {
+            return Ok(());
+        }
+        tracing::debug!(count = events.len(), dropped, "sending access_events");
+        let mut events = events.into_iter().peekable();
+        loop {
+            let chunk: Vec<_> = events.by_ref().take(msg::MAX_ACCESS_EVENTS).collect();
+            let batch = msg::AccessEvents {
+                dropped: std::mem::take(&mut dropped),
+                events: chunk,
+            };
+            self.send(&Envelope::new("access_events", batch)).await?;
+            if events.peek().is_none() {
+                return Ok(());
+            }
+        }
+    }
+
     /// Unknown types: v1 servers send no other requests, so only log.
     fn unknown(&self, env: &Envelope) {
         tracing::warn!("ignoring unknown message type {:?}", env.kind);
@@ -968,7 +995,10 @@ where
                     return Err(anyhow!("no data from server for {}s", READ_DEADLINE.as_secs()));
                 }
                 _ = ping.tick() => self.ws.send(Message::Ping(Vec::new().into())).await?,
-                _ = stats.tick() => self.stats_report().await?,
+                _ = stats.tick() => {
+                    self.stats_report().await?;
+                    self.access_events().await?;
+                }
                 _ = ports.tick() => self.ports_report().await?,
                 _ = procs.tick() => self.procs_report(true).await?,
                 _ = async { match &ssh { Some(a) => a.notify.notified().await, None => (&mut never).await } } => {

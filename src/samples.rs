@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::net::Ipv4Addr;
 use std::time::Duration;
 
-use crate::nflog::Event;
+use crate::nflog::{Event, LogKind};
 use crate::types::{Mac, Net};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -73,7 +73,7 @@ impl Samples {
             last_seen: now,
         });
         s.count += 1;
-        s.blacklisted += e.blacklisted as u64;
+        s.blacklisted += (e.kind == LogKind::SampleBlacklist) as u64;
         s.last_seen = now;
     }
 
@@ -128,7 +128,7 @@ mod tests {
             port,
             src: ip.into(),
             mac: mac.map(|m| m.parse().unwrap()),
-            blacklisted: false,
+            kind: LogKind::Sample,
         }
     }
 

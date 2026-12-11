@@ -268,6 +268,8 @@ pub struct SampleConfig {
     pub max_sources_per_port: usize,
     pub max_age: humantime::Duration,
     pub rate: u32,
+    /// Packets per second for access event sampling. 0 disables access logging.
+    pub access_rate: u32,
 }
 
 impl Default for SampleConfig {
@@ -276,6 +278,7 @@ impl Default for SampleConfig {
             max_sources_per_port: 1000,
             max_age: humantime::Duration::from_str("7d").unwrap(),
             rate: 100,
+            access_rate: 5,
         }
     }
 }

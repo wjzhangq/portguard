@@ -107,6 +107,8 @@ pub struct Capabilities {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ssh_audit_unavailable: Option<String>,
     #[serde(default)]
+    pub access_events: bool,
+    #[serde(default)]
     pub upgrade: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub upgrade_unavailable: Option<String>,
@@ -196,6 +198,40 @@ pub struct SshEvents {
     pub dropped: u64,
     pub events: Vec<SshEvent>,
 }
+
+/// Kind of an access event (protocol.md 7.6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AccessKind {
+    BlacklistDrop,
+    WhitelistMiss,
+    WhitelistAccept,
+}
+
+/// Sampled accesses of one (port, kind, ip, mac) within a stats interval.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccessEvent {
+    pub port: u16,
+    pub kind: AccessKind,
+    pub ip: std::net::Ipv4Addr,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mac: Option<Mac>,
+    /// Number of sampled packets, not an estimated total.
+    pub samples: u64,
+    /// Kernel log rate limit in packets/s per rule.
+    pub sample_rate: u32,
+    pub first_seen: DateTime<Utc>,
+    pub last_seen: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AccessEvents {
+    pub dropped: u64,
+    pub events: Vec<AccessEvent>,
+}
+
+/// Max events in one `access_events` message.
+pub const MAX_ACCESS_EVENTS: usize = 1000;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SshAck {

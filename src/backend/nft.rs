@@ -12,7 +12,8 @@ use crate::plan::{Entry, Plan, PortPlan};
 use crate::types::Mode;
 
 pub const TABLE: &str = "portguard";
-/// Log prefix `pg:<port>:a` (accepted) or `pg:<port>:b` (blacklisted).
+/// Log prefix `pg:<port>:<kind>`: `a` / `b` monitor samples (accepted /
+/// blacklisted), `x` blacklist drop, `w` whitelist accept, `m` whitelist miss.
 pub const LOG_PREFIX: &str = "pg:";
 const NFT_META_IIFTYPE: u32 = 8;
 const ARPHRD_ETHER: u16 = 1;
@@ -91,29 +92,39 @@ fn port_rules(
         Mode::Deny => (nl::NF_ACCEPT, nl::NF_DROP),
         _ => (nl::NF_DROP, nl::NF_ACCEPT),
     };
-    // Monitor sampling: a log-only rule (no verdict) before each verdict
-    // rule, so a limit miss falls through to the verdict instead of skipping it.
-    let log = |kind: &str, port: u16| -> Option<Attrs> {
-        let rate = pp.sample?;
+    let port: u16 = chain[1..].parse().unwrap_or(0);
+    // Log-only rules (no verdict) go before each verdict rule, so a limit
+    // miss falls through to the verdict instead of skipping it.
+    let log_expr = |rate: u32, kind: &str| -> Attrs {
         let l = if rate > 0 {
             ex::limit(rate)
         } else {
             Attrs::new()
         };
-        Some(l.append(ex::log(group, &format!("{LOG_PREFIX}{port}:{kind}"))))
+        l.append(ex::log(group, &format!("{LOG_PREFIX}{port}:{kind}")))
     };
-    let port: u16 = chain[1..].parse().unwrap_or(0);
+    // Monitor sampling (`a` / `b`).
+    let sample = |kind: &str| pp.sample.map(|r| log_expr(r, kind));
+    // Access events: `x` blacklist drop, `w` whitelist accept, `m` whitelist miss.
+    let access = |kind: &str| pp.access_rate.map(|r| log_expr(r, kind));
+    let hit_kind = if pp.mode == Mode::Deny { "w" } else { "x" };
     let mut v = Vec::new();
-    if pp.has_ip_rule() {
-        let m = || ex::payload(nl::NFT_PAYLOAD_NETWORK_HEADER, 12, 4).append(ex::lookup(ip, ids.0));
-        if let Some(l) = log("b", port) {
-            v.push(rule(chain, m().append(l), "ip saddr log"));
+    let push_hit = |v: &mut Vec<Msg>, m: &dyn Fn() -> Attrs, what: &str| {
+        if let Some(l) = sample("b") {
+            v.push(rule(chain, m().append(l), &format!("{what} log")));
+        }
+        if let Some(l) = access(hit_kind) {
+            v.push(rule(chain, m().append(l), &format!("{what} access")));
         }
         v.push(rule(
             chain,
             m().append(ex::counter()).append(ex::verdict(hit)),
-            "ip saddr",
+            what,
         ));
+    };
+    if pp.has_ip_rule() {
+        let m = || ex::payload(nl::NFT_PAYLOAD_NETWORK_HEADER, 12, 4).append(ex::lookup(ip, ids.0));
+        push_hit(&mut v, &m, "ip saddr");
     }
     // Only read the link-layer source on Ethernet interfaces.
     let m = || {
@@ -122,16 +133,14 @@ fn port_rules(
             .append(ex::payload(nl::NFT_PAYLOAD_LL_HEADER, 6, 6))
             .append(ex::lookup(mac, ids.1))
     };
-    if let Some(l) = log("b", port) {
-        v.push(rule(chain, m().append(l), "ether saddr log"));
-    }
-    v.push(rule(
-        chain,
-        m().append(ex::counter()).append(ex::verdict(hit)),
-        "ether saddr",
-    ));
-    if let Some(l) = log("a", port) {
+    push_hit(&mut v, &m, "ether saddr");
+    if let Some(l) = sample("a") {
         v.push(rule(chain, l, "log"));
+    }
+    if pp.mode == Mode::Deny {
+        if let Some(l) = access("m") {
+            v.push(rule(chain, l, "access"));
+        }
     }
     v.push(rule(
         chain,
@@ -469,6 +478,29 @@ mod tests {
         assert_eq!(group, Some(105));
         // A group change alters the rules, so it is a full replace.
         assert!(!p.same_shape(&plan("ports: {80: {mode: monitor}}")));
+    }
+
+    #[test]
+    fn access_rules_follow_mode() {
+        let w = |y: &str, rate: Option<u32>| {
+            let mut p = plan(y);
+            p.ports.values_mut().for_each(|pp| pp.access_rate = rate);
+            let m = full_batch(&p, now());
+            m.iter().map(|m| m.what.clone()).collect::<Vec<_>>()
+        };
+        let y = "ports: {80: {mode: monitor}, 3306: {mode: deny}}";
+        let v = w(y, Some(5));
+        let has = |s: &str| v.iter().any(|x| x == s);
+        // Blacklist ports log hits, whitelist ports log hits and misses.
+        assert!(has("rule p22: ip saddr access"));
+        assert!(has("rule p80: ether saddr access"));
+        assert!(!v.iter().any(|x| x == "rule p80: access"));
+        assert!(has("rule p3306: ip saddr access"));
+        assert!(has("rule p3306: access"));
+        // The access rule sits right before the default verdict.
+        let i = v.iter().position(|x| x == "rule p3306: access").unwrap();
+        assert_eq!(v[i + 1], "rule p3306: default");
+        assert!(!w(y, None).iter().any(|x| x.ends_with("access")));
     }
 
     #[test]

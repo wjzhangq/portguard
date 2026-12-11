@@ -78,6 +78,8 @@ struct RawSample {
     max_age: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     rate: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    access_rate: Option<u32>,
 }
 
 #[derive(Debug, Default, Deserialize, Serialize)]
@@ -194,6 +196,9 @@ pub fn parse(text: &str, now: chrono::DateTime<chrono::Utc>) -> Result<(Config, 
     }
     if let Some(r) = rs.rate {
         sample.rate = r;
+    }
+    if let Some(r) = rs.access_rate {
+        sample.access_rate = r;
     }
     let protected_ports = raw.protected_ports.unwrap_or_else(|| vec![22]);
 
@@ -368,6 +373,7 @@ pub fn to_yaml(c: &Config) -> Result<String> {
             max_sources_per_port: Some(c.sample.max_sources_per_port),
             max_age: Some(c.sample.max_age.to_string()),
             rate: Some(c.sample.rate),
+            access_rate: Some(c.sample.access_rate),
         }),
         ports,
         server: c.server.as_ref().map(|s| RawServer {

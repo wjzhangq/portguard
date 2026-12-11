@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 use std::net::Ipv4Addr;
 use std::sync::{Arc, Mutex};
 
+use crate::access::AccessLog;
 use crate::backend::{Backend, ChainCounters};
 use crate::conntrack::{self, Conn};
 use crate::procfs::{self, Protos};
@@ -76,6 +77,8 @@ pub struct Core<B: Backend, S: Sys> {
     pub state: State<B>,
     pub sys: S,
     pub samples: Arc<Mutex<Samples>>,
+    /// Sampled access events waiting for the next remote report.
+    pub access: Arc<Mutex<AccessLog>>,
     pub open: BTreeMap<u16, Protos>,
     /// Why sampling is unavailable (NFLOG bind failed), shown by `config get`.
     pub sampling_error: Option<String>,
@@ -222,10 +225,13 @@ fn port_of(req: &Request) -> Option<u16> {
 impl<B: Backend, S: Sys> Core<B, S> {
     pub fn new(state: State<B>, sys: S, samples: Arc<Mutex<Samples>>) -> Self {
         let open = sys.listening();
+        let sc = &state.config.sample;
+        let access = AccessLog::new(sc.max_sources_per_port, sc.access_rate);
         Self {
             state,
             sys,
             samples,
+            access: Arc::new(Mutex::new(access)),
             open,
             stats_base: BTreeMap::new(),
             expiry_blocked: None,
@@ -296,6 +302,13 @@ impl<B: Backend, S: Sys> Core<B, S> {
         gw.dedup();
         let docker = self.sys.docker_nets();
         let sc = &self.state.config.sample;
+        {
+            let mut a = self.access.lock().unwrap();
+            a.gateways = gw.clone();
+            a.ignored_nets = docker.clone();
+            a.max_per_port = sc.max_sources_per_port;
+            a.sample_rate = sc.access_rate;
+        }
         let mut s = self.samples.lock().unwrap();
         s.gateways = gw;
         s.max_sources = sc.max_sources_per_port;

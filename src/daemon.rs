@@ -1,5 +1,5 @@
 //! The `portguard run` daemon: installs the rules, serves pgctl on a Unix
-//! socket, polls /proc every 2 s, collects NFLOG samples, and removes the
+//! socket, polls /proc every 2 s, collects NFLOG samples and access events, and removes the
 //! table on SIGTERM / SIGINT. SIGHUP reloads the config.
 
 use anyhow::{bail, Context, Result};
@@ -14,6 +14,7 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::signal::unix::{signal, SignalKind};
 use tokio::sync::Semaphore;
 
+use crate::access::AccessLog;
 use crate::auth;
 use crate::backend::{Backend, NftBackend};
 use crate::config;
@@ -107,7 +108,8 @@ async fn serve(path: PathBuf, upgrade: Arc<upgrade::Upgrade>) -> Result<i32> {
     let core: Shared = Arc::new(Mutex::new(c));
     core.lock().unwrap().tick();
     if let Some((l, _)) = nflog {
-        start_nflog(l, samples, core.clone());
+        let access = core.lock().unwrap().access.clone();
+        start_nflog(l, samples, access, core.clone());
     }
     upgrade.clone().start_timer();
     let dir =
@@ -149,7 +151,12 @@ async fn serve(path: PathBuf, upgrade: Arc<upgrade::Upgrade>) -> Result<i32> {
     result
 }
 
-fn start_nflog(listener: nflog::Listener, samples: Arc<Mutex<Samples>>, core: Shared) {
+fn start_nflog(
+    listener: nflog::Listener,
+    samples: Arc<Mutex<Samples>>,
+    access: Arc<Mutex<AccessLog>>,
+    core: Shared,
+) {
     std::thread::Builder::new()
         .name("nflog".into())
         .spawn(move || loop {
@@ -157,7 +164,14 @@ fn start_nflog(listener: nflog::Listener, samples: Arc<Mutex<Samples>>, core: Sh
                 Ok(events) => {
                     let now = chrono::Utc::now();
                     let mut s = samples.lock().unwrap();
-                    events.iter().for_each(|e| s.record(e, now));
+                    let mut a = access.lock().unwrap();
+                    for e in events {
+                        if e.kind.is_sample() {
+                            s.record(&e, now);
+                        } else {
+                            a.record(&e, now);
+                        }
+                    }
                 }
                 Err(e) => {
                     tracing::error!("sampling stopped: {e:#}");

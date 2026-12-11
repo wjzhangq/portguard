@@ -51,11 +51,19 @@ pub fn build_plan(
 ) -> Result<Plan> {
     let mut plan = Plan::build(cfg, listening, now)?;
     let Some(group) = nflog_group else {
-        plan.ports.values_mut().for_each(|pp| pp.sample = None);
+        // No NFLOG group: no sampling and no access logging.
+        plan.ports.values_mut().for_each(|pp| {
+            pp.sample = None;
+            pp.access_rate = None;
+        });
         return Ok(plan);
     };
     plan.nflog_group = group;
+    // Access events are only useful with a server; a rate of 0 disables them.
+    let access_rate =
+        (cfg.server.is_some() && cfg.sample.access_rate > 0).then_some(cfg.sample.access_rate);
     for (port, pp) in plan.ports.iter_mut() {
+        pp.access_rate = access_rate;
         // Only monitor ports carry a base rate (cfg.sample.rate).
         let Some(rate) = pp.sample else { continue };
         let ctl = sampling
@@ -258,5 +266,29 @@ ports:
         // No NFLOG group: nothing is sampled.
         let p = build_plan(&cfg, &[], None, &none, now()).unwrap();
         assert!(p.ports.values().all(|pp| pp.sample.is_none()));
+    }
+
+    #[test]
+    fn access_rate_needs_server_and_group() {
+        let base = "ports:\n  80: { mode: allow }\n  81: { mode: deny }\n";
+        let server = "server: { url: \"wss://pg.example.com/ws\" }\n";
+        let none = BTreeMap::new();
+        let rates = |yaml: &str, group: Option<u16>| -> Vec<Option<u32>> {
+            let (cfg, _) = config::parse(yaml, now()).unwrap();
+            let p = build_plan(&cfg, &[], group, &none, now()).unwrap();
+            p.ports.values().map(|pp| pp.access_rate).collect()
+        };
+
+        // Default rate applies to every port kind.
+        let with_server = format!("{server}{base}");
+        assert!(rates(&with_server, Some(100)).iter().all(|r| *r == Some(5)));
+        // Configured rate is used as is.
+        let custom = format!("{server}sample: {{ access_rate: 20 }}\n{base}");
+        assert!(rates(&custom, Some(100)).iter().all(|r| *r == Some(20)));
+        // Disabled without a server, without a group, or with rate 0.
+        assert!(rates(base, Some(100)).iter().all(Option::is_none));
+        assert!(rates(&with_server, None).iter().all(Option::is_none));
+        let off = format!("{server}sample: {{ access_rate: 0 }}\n{base}");
+        assert!(rates(&off, Some(100)).iter().all(Option::is_none));
     }
 }

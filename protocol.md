@@ -75,6 +75,7 @@ server:
 | C → S | `event`        | 否            | 客户端事件（如采样不可用）            |
 | C → S | `ssh_events`   | `ssh_ack`     | SSH 登录事件批量上报，见 7.5 节       |
 | S → C | `ssh_ack`      | 否            | 服务端确认已记录 SSH 事件             |
+| C → S | `access_events`| 否            | 访问事件批量上报，见 7.6 节           |
 | 双向  | `error`        | 否            | 协议级错误，通常随后关闭连接          |
 
 远程升级不是单独的消息类型。服务端用 `cmd`（`cmd` 为 `upgrade`）下发，客户端用 `cmd_result` 立即接受或拒绝，之后用 `event` 报告进度和终态，见 8.6 节。
@@ -181,7 +182,8 @@ server:
       "rule_hits": true,
       "procs_report": true,
       "ssh_audit": true,
-      "upgrade": true
+      "upgrade": true,
+      "access_events": true
     },
     "protected_ports": [22]
   }
@@ -204,6 +206,7 @@ server:
 | `capabilities.procs_report` | 是否主动发送 `procs_report`，见 7.4 节                  |
 | `ssh_last_seq`          | 本地 SSH 事件日志中最大的序号；没有过事件为 `0`，见 7.5 节   |
 | `capabilities.ssh_audit` | 能否采集 SSH 登录事件；不能时附带 `ssh_audit_unavailable` 字符串说明原因 |
+| `capabilities.access_events` | 是否开启访问事件上报，见 7.6 节；需要 NFLOG 采样可用、`sample.access_rate > 0` 且配置了远程服务器 |
 | `protected_ports`       | 本地配置的受保护端口，只读                                   |
 | `agent_version`         | 必填。版本号本身，例如 `0.3.0`。与 `portguard --version` 打印的 `portguard 0.3.0` 里的版本号相同，不要带 `portguard ` 前缀 |
 | `arch`                  | 必填。编译目标，只能是 `amd64` 或 `arm64`。`x86_64-unknown-linux-musl` 报 `amd64`，`aarch64-unknown-linux-musl` 报 `arm64`。不要报 `uname -m` 的 `x86_64` 或 `aarch64`。缺字段、空字符串或其他取值时，服务端把该客户端视为不支持远程升级 |
@@ -700,6 +703,71 @@ pgctl 的修改类命令和 `pgctl reload` 执行成功后，立即在本地生�
 - 服务端按 `(client_id, seq)` 去重，收到重复补传时直接再次确认。
 - 服务端持久化全部事件，保留时长由服务端配置决定。
 
+### 7.6 访问事件
+
+访问事件批量上报当前客户端在上次 `stats_report` 以来的端口访问情况，包括：
+
+- **黑名单丢弃**（`blacklist_drop`）：`allow` 或 `monitor` 端口，来源在黑名单中，被丢弃。
+- **白名单未命中**（`whitelist_miss`）：`deny` 端口，来源不在白名单中，被丢弃。
+- **白名单命中**（`whitelist_accept`）：`deny` 端口，来源在白名单中，被放行。
+
+消息格式：
+
+```json
+{
+  "type": "access_events",
+  "id": "ae-1",
+  "ts": "2026-12-09T08:00:00Z",
+  "data": {
+    "dropped": 12,
+    "events": [
+      {
+        "port": 80,
+        "kind": "blacklist_drop",
+        "ip": "1.2.3.4",
+        "mac": "aa:bb:cc:dd:ee:ff",
+        "samples": 5,
+        "sample_rate": 5,
+        "first_seen": "2026-12-09T07:59:10Z",
+        "last_seen": "2026-12-09T07:59:55Z"
+      },
+      {
+        "port": 22,
+        "kind": "whitelist_miss",
+        "ip": "5.6.7.8",
+        "samples": 3,
+        "sample_rate": 5,
+        "first_seen": "2026-12-09T07:59:20Z",
+        "last_seen": "2026-12-09T07:59:40Z"
+      }
+    ]
+  }
+}
+```
+
+| 字段 | 说明 |
+| ---- | ---- |
+| `dropped` | 本周期内因端口已满（`max_sources_per_port`）而被拒绝的新 `(kind, ip, mac)` 组合的采样次数，所有端口合计一个值。分块时只有第一块带实际值，后续块为 `0` |
+| `events` | 访问事件数组，按 `port` 升序、同端口内按 `samples` 降序排列 |
+| `port` | 端口号 |
+| `kind` | `blacklist_drop` / `whitelist_miss` / `whitelist_accept` |
+| `ip` | 来源 IPv4 地址 |
+| `mac` | 来源 MAC 地址，可选。没有 MAC 或 MAC 为网关时省略该字段 |
+| `samples` | 采样计数（实际被打上 NFLOG 标记的数据包数量）。由于内核 `limit` 表达式的每秒上限机制，该数值反映采样后的计数，而非原始总次数。|
+| `sample_rate` | 内核 NFLOG 规则的 `limit` 速率（包/秒），即 `sample.access_rate` 的配置值 |
+| `first_seen` | 该 `(port, kind, ip, mac)` 组合首次被采样的时间（UTC，ISO 8601） |
+| `last_seen` | 该 `(port, kind, ip, mac)` 组合最后一次被采样的时间（UTC，ISO 8601） |
+
+说明：
+
+- `samples` 是采样后的计数，不是原始总次数；原始总次数无法从客户端获知。服务端应将 `samples` 视为带固定速率的采样值，而非估计值。精确的每端口总次数（新建连接数）仍在 `stats_report` 的 `blacklisted` / `allowed` / `dropped` 字段中上报。
+- `sample_rate` 等于客户端配置的 `sample.access_rate`（默认 5 包/秒）。
+- 每个端口最多记录 `max_sources_per_port` 个不同的 `(kind, ip, mac)` 组合（默认 1000）。端口已满时，新组合的采样计入 `dropped`，已有组合继续累加。
+- 事件仅存储在内存中；客户端重启或长时间断线后，期间的事件永久丢失。
+- 事件在每次 `stats_report` 时发送，与 `ssh_events` 不同，**不等待服务端应答**（`access_events` 消息无应答）。
+- 每条消息最多 1000 条事件，超出时分多条消息发送；只有第一条带实际的 `dropped`，后续为 `0`。本周期没有事件且 `dropped` 为 `0` 时不发送。
+- 网关 MAC（检测到的和配置的）上报时省略 `mac`。来源属于检测到的 Docker 桥接子网时不记录。
+
 ## 8. 服务端指令
 
 ### 8.1 `cmd` 与 `cmd_result`
@@ -1057,9 +1125,11 @@ pgctl 的修改类命令和 `pgctl reload` 执行成功后，立即在本地生�
 
 - MAC 地址可以被伪造，管理员审批是唯一的访问控制。管理员批准前应核对 `hostname`、`client_ip`、`machine_id` 与预期一致。
 - 建议 `/ws` 只对内网开放，或通过 TLS 加网络层访问控制保护，减少伪造 MAC 接入的机会。
+- 访问事件（`access_events`）会将来源 IP 和 MAC 地址上报至服务端，服务端据此建立端口访问的源地址画像。管理员应关注此数据的隐私影响并配置相应的访问控制与保留策略。
 - 同一 MAC 上报的 `machine_id` 或 `hostname` 发生变化时，服务端在后台标记“身份变化”，提示可能被冒充。
 - 管理员撤销批准或删除客户端后，服务端应立即以 `4004` 关闭该 MAC 的在线连接。
 - 服务端校验 `ssh_events` 的字段：`user` 最长 64 字节，`key_fingerprint` 最长 128 字节，IP 和端口格式合法，每批最多 500 条；不合法的事件丢弃并记录日志，其余照常保存和确认。
+- 服务端同样校验 `access_events` 中的 IP/MAC 格式、端口范围和 `kind` 取值。非法事件丢弃，其余照常保存。
 - 远程指令不能绕过本地安全约束：`protected_ports` 只能在本地修改，受保护端口不能设为 `deny`；网关 MAC 永远不能加入名单。策略指令里的 `force` 只能跳过 pgctl 中同样可以用 `--force` 跳过的确认。升级指令里的 `force` 只允许重新安装同一版本，不能跳过架构检查，也不能让不支持升级的进程执行升级。
 - 客户端校验服务端消息中的所有字段（端口范围、IP/MAC 格式、名单类型、字符串长度）。`comment` 最长 256 字节，单个端口的名单最多 10000 条，超出时返回 `invalid_argument`。
 - 所有远程修改与 pgctl 修改一样写入客户端审计日志，记录 `operator`、`cmd`、`revision` 和修改前后的名单。服务端记录收到的每条 `op`，包括被拒绝的。

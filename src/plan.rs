@@ -23,6 +23,9 @@ pub struct PortPlan {
     /// NFLOG sampling in `monitor` mode: `Some(rate)` per second, 0 means
     /// unlimited; `None` means no log rules.
     pub sample: Option<u32>,
+    /// Access event logging rate (packets/s) for x/w/m prefixes. `None` when
+    /// disabled (no NFLOG group, no server, or rate is 0).
+    pub access_rate: Option<u32>,
 }
 
 impl PortPlan {
@@ -70,6 +73,7 @@ impl Plan {
                 ips: BTreeMap::new(),
                 macs: BTreeMap::new(),
                 sample: (mode == Mode::Monitor).then_some(cfg.sample.rate),
+                access_rate: None,
             };
             for r in rules {
                 if r.expires_at.is_some_and(|t| t <= now) {
@@ -105,7 +109,11 @@ impl Plan {
                 .iter()
                 .zip(&other.ports)
                 .all(|((pa, a), (pb, b))| {
-                    pa == pb && a.mode == b.mode && a.mac_only == b.mac_only && a.sample == b.sample
+                    pa == pb
+                        && a.mode == b.mode
+                        && a.mac_only == b.mac_only
+                        && a.sample == b.sample
+                        && a.access_rate == b.access_rate
                 })
     }
 

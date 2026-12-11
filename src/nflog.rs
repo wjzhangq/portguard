@@ -23,14 +23,46 @@ const NFULA_PAYLOAD: u16 = 9;
 const NFULA_PREFIX: u16 = 10;
 const AF_INET: u8 = libc::AF_INET as u8;
 
+/// Which log rule produced an event (the kind letter in the log prefix).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum LogKind {
+    /// `a`: monitor-port sample, not in the blacklist.
+    Sample,
+    /// `b`: monitor-port sample that hit the blacklist (dropped).
+    SampleBlacklist,
+    /// `x`: blacklist drop on an `allow` / `monitor` port.
+    BlacklistDrop,
+    /// `w`: whitelist accept on a `deny` port.
+    WhitelistAccept,
+    /// `m`: whitelist miss on a `deny` port (dropped).
+    WhitelistMiss,
+}
+
+impl LogKind {
+    pub fn from_prefix(kind: &str) -> Option<Self> {
+        Some(match kind {
+            "a" => LogKind::Sample,
+            "b" => LogKind::SampleBlacklist,
+            "x" => LogKind::BlacklistDrop,
+            "w" => LogKind::WhitelistAccept,
+            "m" => LogKind::WhitelistMiss,
+            _ => return None,
+        })
+    }
+
+    /// Monitor-port sample kinds feed `Samples`; the others are access events.
+    pub fn is_sample(self) -> bool {
+        matches!(self, LogKind::Sample | LogKind::SampleBlacklist)
+    }
+}
+
 /// One logged new connection.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Event {
     pub port: u16,
     pub src: Ipv4Addr,
     pub mac: Option<Mac>,
-    /// Hit the blacklist (and was dropped).
-    pub blacklisted: bool,
+    pub kind: LogKind,
 }
 
 pub struct Listener {
@@ -147,6 +179,7 @@ pub fn parse_packet(data: &[u8]) -> Option<Event> {
     let a = nl::parse_attrs(data);
     let prefix = nl::attr_str(&a, NFULA_PREFIX)?;
     let (port, kind) = prefix.strip_prefix(LOG_PREFIX)?.split_once(':')?;
+    let kind = LogKind::from_prefix(kind)?;
     let ip = nl::attr(&a, NFULA_PAYLOAD)?;
     if ip.len() < 20 || ip[0] >> 4 != 4 {
         return None;
@@ -160,6 +193,52 @@ pub fn parse_packet(data: &[u8]) -> Option<Event> {
         port: port.parse().ok()?,
         src: Ipv4Addr::new(ip[12], ip[13], ip[14], ip[15]),
         mac,
-        blacklisted: kind == "b",
+        kind,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn packet(prefix: &str, mac: Option<[u8; 6]>) -> Vec<u8> {
+        let mut ip = vec![0u8; 20];
+        ip[0] = 0x45;
+        ip[12..16].copy_from_slice(&[203, 0, 113, 7]);
+        let mut a = Attrs::new()
+            .str(NFULA_PREFIX, prefix)
+            .bytes(NFULA_PAYLOAD, &ip);
+        if let Some(m) = mac {
+            let mut hw = vec![0, 6, 0, 0];
+            hw.extend_from_slice(&m);
+            hw.extend_from_slice(&[0, 0]);
+            a = a.bytes(NFULA_HWADDR, &hw);
+        }
+        a.0
+    }
+
+    #[test]
+    fn parse_prefix_kinds() {
+        let cases = [
+            ("a", LogKind::Sample),
+            ("b", LogKind::SampleBlacklist),
+            ("x", LogKind::BlacklistDrop),
+            ("w", LogKind::WhitelistAccept),
+            ("m", LogKind::WhitelistMiss),
+        ];
+        for (k, want) in cases {
+            let e = parse_packet(&packet(&format!("{LOG_PREFIX}8080:{k}"), None)).unwrap();
+            assert_eq!(e.kind, want, "kind {k}");
+            assert_eq!(e.port, 8080);
+            assert_eq!(e.src, Ipv4Addr::new(203, 0, 113, 7));
+            assert_eq!(e.mac, None);
+        }
+        let mac = [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff];
+        let e = parse_packet(&packet(&format!("{LOG_PREFIX}22:w"), Some(mac))).unwrap();
+        assert_eq!(e.mac, Some(Mac(mac)));
+        assert!(!e.kind.is_sample());
+        // Unknown kind and foreign prefixes are ignored.
+        assert!(parse_packet(&packet(&format!("{LOG_PREFIX}80:z"), None)).is_none());
+        assert!(parse_packet(&packet("other:80:a", None)).is_none());
+    }
 }
