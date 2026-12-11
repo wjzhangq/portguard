@@ -1,5 +1,5 @@
 //! Server-triggered upgrade against a mock WebSocket server and a mock
-//! HTTP file server on 127.0.0.1 (protocol.md 8.x). The "binary" is a shell
+//! HTTP file server on 127.0.0.1 (protocol.md 8.6). The "binary" is a shell
 //! script that prints a version, so no real executable is replaced.
 
 use anyhow::Result;
@@ -9,7 +9,7 @@ use portguard::conntrack::Conn;
 use portguard::ops::{Core, Sys};
 use portguard::procfs::{PortOwner, Protos};
 use portguard::remote::link::Remote;
-use portguard::remote::upgrade::Upgrade;
+use portguard::remote::upgrade::{Upgrade, ARCH};
 use portguard::samples::Samples;
 use portguard::state::State;
 use portguard::types::{Mac, Net};
@@ -117,6 +117,10 @@ fn make_script(path: &Path, version: &str) {
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
 }
 
+fn arch() -> &'static str {
+    ARCH.expect("tests need an amd64 or arm64 build")
+}
+
 fn sha256(data: &[u8]) -> String {
     format!("{:x}", Sha256::digest(data))
 }
@@ -180,6 +184,7 @@ async fn upgrade_success_path() {
     let hello = next(&mut ws, "hello").await;
     let hello_id = hello["id"].as_str().unwrap().to_string();
     assert_eq!(hello["data"]["capabilities"]["upgrade"], true);
+    assert_eq!(hello["data"]["arch"], arch());
     welcome(&mut ws, &hello_id).await;
     let new_bin = std::fs::read_to_string(&exe).unwrap();
     let new_bin = new_bin.replace("0.1.0", "0.2.0");
@@ -190,11 +195,25 @@ async fn upgrade_success_path() {
     let r = cmd(
         &mut ws,
         "upgrade",
-        json!({"version": "0.2.0", "url": url, "sha256": hash, "size": size, "force": false}),
+        json!({"upgrade_id": "upg_1", "version": "0.2.0", "arch": arch(), "url": url, "sha256": hash, "size": size, "force": false}),
     )
     .await;
     assert_eq!(r["ok"], true, "{r}");
     assert_eq!(r["result"]["state"], "accepted");
+    assert_eq!(r["result"]["upgrade_id"], "upg_1");
+    let mut stages = Vec::new();
+    while stages.last().map(String::as_str) != Some("install") {
+        let ev = next_event(&mut ws, "upgrade_progress").await;
+        assert_eq!(ev["upgrade_id"], "upg_1", "{ev}");
+        let stage = ev["stage"].as_str().unwrap().to_string();
+        if stage == "download" {
+            assert_eq!(ev["total"], size, "{ev}");
+        }
+        if stages.last() != Some(&stage) {
+            stages.push(stage);
+        }
+    }
+    assert_eq!(stages, ["download", "verify", "selftest", "install"]);
     // Do what the daemon does: wait for the exit signal, then stop the session.
     let mut exit = upgrade.subscribe();
     tokio::time::timeout(Duration::from_secs(20), exit.wait_for(|r| r.is_some()))
@@ -208,6 +227,7 @@ async fn upgrade_success_path() {
     });
     let shutdown_ev = next_event(&mut ws, "shutdown").await;
     assert_eq!(shutdown_ev["reason"], "upgrade");
+    assert_eq!(shutdown_ev["upgrade_id"], "upg_1");
     // The binary is swapped and the marker is pending.
     assert!(dir.path().join("upgrade.json").exists());
     let replaced = std::fs::read_to_string(&exe).unwrap();
@@ -242,7 +262,7 @@ async fn push(
     let r = cmd(
         ws,
         "upgrade",
-        json!({"version": version, "url": url, "sha256": hash, "size": size}),
+        json!({"upgrade_id": "upg_2", "version": version, "arch": arch(), "url": url, "sha256": hash, "size": size}),
     )
     .await;
     (r, task)
@@ -260,6 +280,7 @@ async fn sha_mismatch_reports_verify() {
     let ev = next_event(&mut ws, "upgrade_failed").await;
     assert_eq!(ev["stage"], "verify", "{ev}");
     assert_eq!(ev["to"], "0.2.0");
+    assert_eq!(ev["upgrade_id"], "upg_2");
     task.await.unwrap();
     assert!(std::fs::read_to_string(&exe).unwrap().contains("0.1.0"));
     assert!(!dir.path().join("portguard.new").exists());
@@ -303,7 +324,7 @@ async fn upgrade_unavailable_without_capability() {
     let hello = next(&mut ws, "hello").await;
     assert_eq!(hello["data"]["capabilities"]["upgrade"], false);
     welcome(&mut ws, hello["id"].as_str().unwrap()).await;
-    let r = cmd(&mut ws, "upgrade", json!({"version": "0.9.9", "url": "http://127.0.0.1:8000/pg", "sha256": "0".repeat(64), "size": 100})).await;
+    let r = cmd(&mut ws, "upgrade", json!({"upgrade_id": "upg_3", "version": "0.9.9", "arch": arch(), "url": "http://127.0.0.1:8000/pg", "sha256": "0".repeat(64), "size": 100})).await;
     assert_eq!(r["ok"], false, "{r}");
     assert_eq!(r["error"]["code"], "unavailable", "{r}");
     remote.stop("done").await;
@@ -316,6 +337,7 @@ async fn rejected_while_marker_exists() {
     make_script(&exe, "0.1.0");
     let (mut ws, mut remote, _up) = connected(dir.path(), &exe).await;
     let m = portguard::remote::upgrade::Marker {
+        upgrade_id: "upg_0".into(),
         from: "0.0.9".into(),
         to: "9.0.0".into(),
         sha256: "x".into(),
@@ -331,8 +353,145 @@ async fn rejected_while_marker_exists() {
         serde_json::to_string(&m).unwrap(),
     )
     .unwrap();
-    let r = cmd(&mut ws, "upgrade", json!({"version": "0.2.0", "url": "http://127.0.0.1:1/x", "sha256": "0".repeat(64), "size": 10})).await;
+    let r = cmd(&mut ws, "upgrade", json!({"upgrade_id": "upg_4", "version": "0.2.0", "arch": arch(), "url": "http://127.0.0.1:1/x", "sha256": "0".repeat(64), "size": 10})).await;
     assert_eq!(r["ok"], false, "{r}");
     assert_eq!(r["error"]["code"], "unavailable");
+    remote.stop("done").await;
+}
+
+/// Fake HTTP server that redirects the first GET to `location`.
+async fn redirect_server(
+    location: impl Fn(u16) -> String + Send + 'static,
+) -> (u16, tokio::task::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let task = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut buf = vec![0u8; 1024];
+        let _ = stream.read(&mut buf).await.unwrap();
+        let resp = format!(
+            "HTTP/1.1 302 Found\r\nLocation: {}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            location(port)
+        );
+        stream.write_all(resp.as_bytes()).await.unwrap();
+    });
+    (port, task)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cross_host_redirect_fails_download() {
+    let dir = tempfile::tempdir().unwrap();
+    let exe = dir.path().join("portguard");
+    make_script(&exe, "0.1.0");
+    let (mut ws, mut remote, _up) = connected(dir.path(), &exe).await;
+    // Same machine, different host name: must not be followed.
+    let (port, task) = redirect_server(|p| format!("http://localhost:{p}/pg")).await;
+    let url = format!("http://127.0.0.1:{port}/pg");
+    let r = cmd(
+        &mut ws,
+        "upgrade",
+        json!({"upgrade_id": "upg_5", "version": "0.2.0", "arch": arch(), "url": url, "sha256": "0".repeat(64), "size": 10}),
+    )
+    .await;
+    assert_eq!(r["ok"], true, "{r}");
+    let ev = next_event(&mut ws, "upgrade_failed").await;
+    assert_eq!(ev["stage"], "download", "{ev}");
+    assert_eq!(ev["upgrade_id"], "upg_5");
+    assert!(ev["error"].as_str().unwrap().contains("host"), "{ev}");
+    task.await.unwrap();
+    assert!(!dir.path().join("portguard.new").exists());
+    remote.stop("done").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn url_host_must_match_server() {
+    let dir = tempfile::tempdir().unwrap();
+    let exe = dir.path().join("portguard");
+    make_script(&exe, "0.1.0");
+    let (mut ws, mut remote, _up) = connected(dir.path(), &exe).await;
+    let r = cmd(&mut ws, "upgrade", json!({"upgrade_id": "upg_6", "version": "0.2.0", "arch": arch(), "url": "http://example.com/pg", "sha256": "0".repeat(64), "size": 10})).await;
+    assert_eq!(r["ok"], false, "{r}");
+    assert_eq!(r["error"]["code"], "invalid_argument", "{r}");
+    remote.stop("done").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wrong_arch_is_rejected_even_with_force() {
+    let dir = tempfile::tempdir().unwrap();
+    let exe = dir.path().join("portguard");
+    make_script(&exe, "0.1.0");
+    let (mut ws, mut remote, _up) = connected(dir.path(), &exe).await;
+    let other = if arch() == "amd64" { "arm64" } else { "amd64" };
+    let r = cmd(&mut ws, "upgrade", json!({"upgrade_id": "upg_7", "version": "0.2.0", "arch": other, "url": "http://127.0.0.1:1/pg", "sha256": "0".repeat(64), "size": 10, "force": true})).await;
+    assert_eq!(r["ok"], false, "{r}");
+    assert_eq!(r["error"]["code"], "unsupported_arch", "{r}");
+    remote.stop("done").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unknown_args_are_ignored() {
+    let dir = tempfile::tempdir().unwrap();
+    let exe = dir.path().join("portguard");
+    make_script(&exe, "0.1.0");
+    let (mut ws, mut remote, _up) = connected(dir.path(), &exe).await;
+    let body = b"#!/bin/sh\necho portguard 9.9.9\n".to_vec();
+    let (size, hash) = (body.len(), sha256(&body));
+    let (port, task) = http_server(body).await;
+    let url = format!("http://127.0.0.1:{port}/pg");
+    let r = cmd(
+        &mut ws,
+        "upgrade",
+        json!({"upgrade_id": "upg_8", "version": "0.2.0", "arch": arch(), "url": url, "sha256": hash, "size": size, "channel": "beta"}),
+    )
+    .await;
+    assert_eq!(r["ok"], true, "{r}");
+    // Selftest fails (wrong version); the point is that it was accepted.
+    let ev = next_event(&mut ws, "upgrade_failed").await;
+    assert_eq!(ev["upgrade_id"], "upg_8");
+    task.await.unwrap();
+    remote.stop("done").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rollback_reported_after_welcome() {
+    use portguard::remote::upgrade::{Marker, Phase, Start, VERSION};
+    let dir = tempfile::tempdir().unwrap();
+    let exe = dir.path().join("portguard");
+    make_script(&exe, VERSION);
+    let m = Marker {
+        upgrade_id: "upg_9".into(),
+        from: VERSION.into(),
+        to: "9.9.9".into(),
+        sha256: "x".into(),
+        old_path: dir.path().join("portguard.old"),
+        phase: Phase::RolledBack,
+        starts: 4,
+        deadline: chrono::Utc::now(),
+        stage: Some("start".into()),
+        error: Some("crashed".into()),
+    };
+    let marker = dir.path().join("upgrade.json");
+    std::fs::write(&marker, serde_json::to_string(&m).unwrap()).unwrap();
+    let ws_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = ws_listener.local_addr().unwrap();
+    let (mut remote, upgrade) = setup_with_upgrade(dir.path(), addr, &exe).await;
+    assert_eq!(upgrade.on_start(), Start::Run);
+    remote.sync_server().await;
+    let (tcp, _) = ws_listener.accept().await.unwrap();
+    let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+    let hello = next(&mut ws, "hello").await;
+    welcome(&mut ws, hello["id"].as_str().unwrap()).await;
+    let ev = next_event(&mut ws, "upgrade_rolled_back").await;
+    assert_eq!(ev["upgrade_id"], "upg_9", "{ev}");
+    assert_eq!(ev["stage"], "start");
+    assert_eq!(ev["to"], "9.9.9");
+    // The marker goes only after the event is sent.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while marker.exists() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("marker not deleted");
     remote.stop("done").await;
 }

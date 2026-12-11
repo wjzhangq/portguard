@@ -303,6 +303,8 @@ struct Sess<B: Backend, S: Sys> {
     procs_last: Option<Vec<(u16, String, u32)>>,
     upgrade: Arc<super::upgrade::Upgrade>,
     allow_http: bool,
+    /// Host of `server.url`; upgrade downloads must come from it.
+    server_host: String,
 }
 
 /// MAC of the interface holding `ip`, lowercase with colons.
@@ -358,6 +360,7 @@ where
                 ssh_last_seq,
                 protocol: msg::PROTOCOL,
                 agent_version: env!("PORTGUARD_VERSION").to_string(),
+                arch: super::upgrade::ARCH.unwrap_or("").to_string(),
                 hostname: read_trim("/proc/sys/kernel/hostname"),
                 client_ip,
                 interfaces,
@@ -550,8 +553,9 @@ where
             Ok(s.pending().cloned().collect())
         })
         .await?;
-        if let Some(ev) = self.upgrade.take_rolled_back() {
+        if let Some(ev) = self.upgrade.rolled_back_event() {
             self.send(&Envelope::new("event", ev)).await?;
+            self.upgrade.ack_rolled_back();
         }
         self.upgrade_events().await?;
         for op in ops {
@@ -681,13 +685,13 @@ where
                 return self.send(&Envelope::reply("cmd_result", &env.id, r)).await;
             }
         };
-        let r = match self.upgrade.begin(args, self.allow_http) {
-            Ok(()) => CmdResult {
+        let r = match self.upgrade.begin(args, self.allow_http, &self.server_host) {
+            Ok(id) => CmdResult {
                 ok: true,
                 revision: self.store.lock().unwrap().state.revision,
                 messages: vec![],
                 error: None,
-                result: Some(serde_json::json!({"state": "accepted"})),
+                result: Some(serde_json::json!({"state": "accepted", "upgrade_id": id})),
             },
             Err(e) => CmdResult {
                 ok: false,
@@ -978,7 +982,7 @@ where
                     Some(ToClient::Event(ev)) => self.send(&Envelope::new("event", ev)).await?,
                     Some(ToClient::Shutdown(reason, done)) => {
                         self.end.stop = true;
-                        let ev = shutdown_event(&reason);
+                        let ev = self.upgrade.shutdown_event(&reason);
                         let _ = self.send(&Envelope::new("event", ev)).await;
                         let _ = self.ws.send(close_frame(1000, "shutdown")).await;
                         let _ = self.ws.flush().await;
@@ -1001,8 +1005,8 @@ where
                 self.handle_sync(env).await?;
                 if self.store.lock().unwrap().state.synced && self.end.synced_at.is_none() {
                     self.end.synced_at = Some(Instant::now());
-                    if let Some(ev) = self.upgrade.confirm() {
-                        self.send(&Envelope::new("event", ev)).await?;
+                    if self.upgrade.confirm() {
+                        self.upgrade_events().await?;
                     }
                 }
                 Ok(())
@@ -1023,15 +1027,6 @@ where
     }
 }
 
-fn shutdown_event(reason: &str) -> Event {
-    let mut extra = serde_json::Map::new();
-    extra.insert("reason".into(), reason.into());
-    Event {
-        event: "shutdown".into(),
-        extra,
-    }
-}
-
 /// Reconnect loop. Never gives up; ends only on shutdown.
 async fn run<B, S>(
     core: Shared<Core<B, S>>,
@@ -1045,6 +1040,7 @@ async fn run<B, S>(
     S: Sys + Send + 'static,
 {
     let allow_http = server.url.to_ascii_lowercase().starts_with("ws://");
+    let server_host = super::http::host_of(&server.url).unwrap_or_default();
     let mut attempt: u32 = 0;
     loop {
         let mut end = End::default();
@@ -1065,6 +1061,7 @@ async fn run<B, S>(
                     procs_last: None,
                     upgrade: upgrade.clone(),
                     allow_http,
+                    server_host: server_host.clone(),
                 };
                 let r = async {
                     s.hello().await?;

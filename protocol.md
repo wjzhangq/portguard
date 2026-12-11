@@ -19,7 +19,7 @@
 | 帧类型   | 只用文本帧，每帧一条 UTF-8 JSON 消息。收到二进制帧时以 `1003` 关闭 |
 | 单帧上限 | 1 MiB。超限时接收方以 `1009` 关闭                            |
 | 心跳     | 客户端每 20 秒发送 WebSocket Ping；60 秒内未收到任何帧（含 Pong）即视为断线并重连。服务端同样可以发送 Ping，客户端自动回复 Pong |
-| 处理顺序 | 客户端按收到的顺序逐条处理服务端消息，一条处理完再处理下一条 |
+| 处理顺序 | 客户端按收到的顺序逐条处理服务端消息，一条处理完再处理下一条。`upgrade` 在回复 `cmd_result` 后即算处理完，下载和替换在会话循环之外进行，见 8.6 节 |
 
 ### 1.1 客户端配置
 
@@ -65,17 +65,19 @@ server:
 | S → C | `welcome`      | 否            | 确认会话，下发运行参数                |
 | S → C | `sync`         | `sync_result` | 下发完整策略，客户端整体替换          |
 | C → S | `sync_result`  | 否            | 策略应用结果                          |
-| S → C | `cmd`          | `cmd_result`  | 单条指令（查询、修改或升级） |
+| S → C | `cmd`          | `cmd_result`  | 单条指令（查询或修改）                |
 | C → S | `cmd_result`   | 否            | 指令执行结果                          |
 | C → S | `op`           | `op_ack`      | 本地操作（pgctl、reload）同步到服务端 |
 | S → C | `op_ack`       | 否            | 服务端确认已记录本地操作              |
 | C → S | `ports_report` | 否            | 端口信息全量上报                      |
 | C → S | `procs_report` | 否            | 进程信息全量上报                      |
 | C → S | `stats_report` | 否            | 流量统计上报                          |
-| C → S | `event`        | 否            | 客户端事件（如采样不可用、升级状态），见 7.3 节 |
+| C → S | `event`        | 否            | 客户端事件（如采样不可用）            |
 | C → S | `ssh_events`   | `ssh_ack`     | SSH 登录事件批量上报，见 7.5 节       |
 | S → C | `ssh_ack`      | 否            | 服务端确认已记录 SSH 事件             |
 | 双向  | `error`        | 否            | 协议级错误，通常随后关闭连接          |
+
+远程升级不是单独的消息类型。服务端用 `cmd`（`cmd` 为 `upgrade`）下发，客户端用 `cmd_result` 立即接受或拒绝，之后用 `event` 报告进度和终态，见 8.6 节。
 
 ### 2.2 错误对象
 
@@ -98,7 +100,10 @@ server:
 | `not_approved`                     | 该 MAC 尚未批准，服务端忽略 `hello` 以外的业务消息          |
 | `rejected`                         | 该 MAC 已被管理员拒绝，随后以 `4011` 关闭                   |
 | `unknown_type` / `unknown_command` | 不认识的消息类型或指令                                      |
+| `unsupported_arch`                 | `upgrade` 的 `args.arch` 与本机编译架构不一致，下载前由 `cmd_result` 返回。`force` 不能跳过 |
 | `internal`                         | 客户端内部错误（如内核下发失败），之前的策略保持生效        |
+
+下载失败和校验失败不走 `cmd_result`。客户端已经用 `cmd_result` 接受升级之后，用 `upgrade_failed` 事件报告，`stage` 分别为 `download` 和 `verify`，见 8.6 节。
 
 ## 3. 认证流程
 
@@ -155,6 +160,7 @@ server:
   "data": {
     "protocol": 1,
     "agent_version": "0.3.0",
+    "arch": "amd64",
     "hostname": "web-01",
     "mac": "00:16:3e:01:02:03",
     "client_ip": "10.0.0.5",
@@ -198,8 +204,10 @@ server:
 | `capabilities.procs_report` | 是否主动发送 `procs_report`，见 7.4 节                  |
 | `ssh_last_seq`          | 本地 SSH 事件日志中最大的序号；没有过事件为 `0`，见 7.5 节   |
 | `capabilities.ssh_audit` | 能否采集 SSH 登录事件；不能时附带 `ssh_audit_unavailable` 字符串说明原因 |
-| `capabilities.upgrade`  | 能否接受远程升级指令，见 8.6 节；不能时附带 `upgrade_unavailable` 字符串说明原因 |
 | `protected_ports`       | 本地配置的受保护端口，只读                                   |
+| `agent_version`         | 必填。版本号本身，例如 `0.3.0`。与 `portguard --version` 打印的 `portguard 0.3.0` 里的版本号相同，不要带 `portguard ` 前缀 |
+| `arch`                  | 必填。编译目标，只能是 `amd64` 或 `arm64`。`x86_64-unknown-linux-musl` 报 `amd64`，`aarch64-unknown-linux-musl` 报 `arm64`。不要报 `uname -m` 的 `x86_64` 或 `aarch64`。缺字段、空字符串或其他取值时，服务端把该客户端视为不支持远程升级 |
+| `capabilities.upgrade`  | 能否替换自身二进制，见 8.6 节。只有同时满足「由 systemd 启动」（进程环境里有 `INVOCATION_ID`）和「可执行文件所在目录可写」时才为 `true`。为 `false` 时必须带 `upgrade_unavailable`，内容是原因，例如 `not running under systemd` 或 `executable directory is not writable`。服务端只在该项为 `true` 且 `arch` 为 `amd64` 或 `arm64` 时提供升级 |
 
 ### 3.2 `welcome`
 
@@ -577,7 +585,11 @@ pgctl 的修改类命令和 `pgctl reload` 执行成功后，立即在本地生�
 | `sampling_unavailable` | NFLOG 采样从可用变为不可用                                   | `reason`      |
 | `sampling_available`   | 采样恢复可用                                                 | `nflog_group` |
 | `apply_failed`         | 周期任务（如监听端口变化后重算规则）下发内核失败，旧规则仍生效 | `error`       |
-| `shutdown`             | 守护进程正常退出前                                           | `reason`      |
+| `shutdown`             | 守护进程正常退出前。`reason` 为 `upgrade` 时表示因远程升级退出，并带 `upgrade_id`，见 8.6 节 | `reason`、`upgrade_id` |
+| `upgrade_progress`     | 升级进入 `download`、`verify`、`selftest`、`install` 时各发一次 | `upgrade_id`、`stage`；`download` 可带 `bytes`、`total` |
+| `upgrade_failed`       | 替换完成前失败，旧二进制继续运行                             | `upgrade_id`、`from`、`to`、`stage`、`error` |
+| `upgrade_succeeded`    | 新版本第一次 `sync_result` 成功之后                          | `upgrade_id`、`from`、`to` |
+| `upgrade_rolled_back`  | 回滚后的旧版本在 `welcome` 之后发送                          | `upgrade_id`、`from`、`to`、`stage`、`error` |
 | `interfaces_changed`   | 网卡或地址变化，合并 2 秒内的变化后发送                      | `interfaces`，结构同 `hello.interfaces` |
 
 服务端不回应 `event`。本地策略修改不走 `event`，走 `op`（见第 6 节）。
@@ -724,12 +736,12 @@ pgctl 的修改类命令和 `pgctl reload` 执行成功后，立即在本地生�
 }
 ```
 
-- `cmd` 和 `args` 的字段与 `src/proto.rs` 的 `Request` 一致：`cmd` 是变体名（snake_case），`args` 是变体的字段。
-- `revision` 只用于修改类指令，必须等于客户端当前修订号加 1，见第 6 节。
+- `cmd` 和 `args` 的字段与 `src/proto.rs` 的 `Request` 一致：`cmd` 是变体名（snake_case），`args` 是变体的字段。`upgrade` 是例外，它不在 `Request` 里，字段见 8.6 节。
+- `revision` 只用于修改类指令，必须等于客户端当前修订号加 1，见第 6 节。`upgrade` 不带 `revision`，也不改修订号。
 - `operator` 是服务端操作人，写入客户端审计日志，调用方记为 `remote:<operator>`。
 - `cmd_result.data` 对应 pgctl 的 `Response`：`ok`、`error`、`messages`，查询结果放在 `result` 中，结构同 `proto.rs` 的 `Data`。
 - `revision` 是执行后客户端的当前修订号。
-- 客户端 30 秒内未返回 `cmd_result` 时，服务端可认为该指令结果未知，下发 `sync` 对齐状态。
+- 客户端 30 秒内未返回 `cmd_result` 时，服务端可认为该指令结果未知，下发 `sync` 对齐状态。`upgrade` 的这 30 秒只覆盖接受或拒绝；下载和替换的结果走 `event`，不占用这 30 秒。
 
 ### 8.2 查询类指令
 
@@ -900,9 +912,29 @@ pgctl 的修改类命令和 `pgctl reload` 执行成功后，立即在本地生�
 
 ### 8.6 升级客户端
 
-服务端可以让客户端下载新版本二进制并替换自身。`upgrade` 只能由服务端下发，没有对应的 pgctl 指令：它不修改策略，不属于共用的指令集，也不写入操作日志。
+服务端让客户端下载新的 `portguard` 二进制并替换自身。升级不修改策略，没有对应的 pgctl 指令，不写入操作日志，也不改变修订号。它使用已有的 `cmd` / `cmd_result`，长过程用 `event` 汇报。没有单独的 `upgrade` 消息类型。
 
-请求：
+服务端只在下面三条都成立时下发：
+
+- `hello.arch` 是 `amd64` 或 `arm64`
+- `hello.capabilities.upgrade` 为 `true`
+- 升级包的 `arch` 等于 `hello.arch`，且 `version` 与 `hello.agent_version` 不同；版本相同时必须带 `force: true`（重新安装）
+
+缺 `arch`、`arch` 不是这两个字符串、或 `capabilities.upgrade` 不为 `true` 的客户端，后台显示为不支持远程升级，服务端不下发。`force` 不能代替这三项。进程里没有升级代码时，任何指令都无法把升级能力装进去。
+
+**升级包**
+
+- 管理员按 `(version, arch)` 上传。`arch` 只能是 `amd64` 或 `arm64`。
+- 文件是单个 ELF 可执行文件，就是新的 `portguard`。不是 `tar.gz`，也不包含 `pgctl`。客户端下载后直接执行它做自测，再替换正在运行的 `portguard`。
+- 服务端计算文件的 `sha256` 和 `size`，下发时原样带给客户端。最大 64 MiB。
+
+**下发时机**
+
+- 本次会话的 `sync_result` 为 `ok: true` 之后才能下发。离线客户端排队，重连并且 `sync_result` 成功后再发。
+- 同一客户端同时只有一个未结束的升级（排队、已接受、下载中、重启中、等待确认）。
+- 只有还在排队、尚未写入 WebSocket 的任务可以取消。客户端已经用 `cmd_result` 接受之后，必须跑完并发送终态事件。
+
+**请求**
 
 ```json
 {
@@ -913,8 +945,10 @@ pgctl 的修改类命令和 `pgctl reload` 执行成功后，立即在本地生�
     "cmd": "upgrade",
     "operator": "alice",
     "args": {
-      "version": "0.2.0",
-      "url": "https://releases.example.com/portguard-0.2.0-x86_64-musl",
+      "upgrade_id": "upg_91",
+      "version": "0.4.0",
+      "arch": "amd64",
+      "url": "https://pg.example.com/download/upgrade/Zq3...",
       "sha256": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
       "size": 7340032,
       "force": false
@@ -923,64 +957,101 @@ pgctl 的修改类命令和 `pgctl reload` 执行成功后，立即在本地生�
 }
 ```
 
-| 参数      | 说明                                                         |
-| --------- | ------------------------------------------------------------ |
-| `version` | 必填。新版本号，与新二进制 `--version` 输出中的版本一致      |
-| `url`     | 必填。下载地址，必须是 `https://`；只有会话本身是 `ws://` 时才接受 `http://` |
-| `sha256`  | 必填。二进制的 SHA-256，64 位十六进制                        |
-| `size`    | 必填。二进制字节数，最大 64 MiB，必须等于 HTTP 应答的 `Content-Length` |
-| `force`   | 可选，默认 `false`。`version` 等于当前版本时必须为 `true` 才执行（重新安装） |
+不带 `revision`。`args` 里不认识的字段忽略，以便以后加字段。
 
-- 不需要 `revision`，`sync` 之前也可以下发。
-- 客户端校验参数后立即应答 `{"ok": true, "result": {"state": "accepted"}}`，下载在后台进行，会话照常工作。结果通过事件上报。
-- 参数不合法时返回 `invalid_argument`。`capabilities.upgrade` 为 `false`、已有升级在进行或等待确认时返回 `unavailable`。
-- 客户端只有在 systemd 下运行（存在 `INVOCATION_ID`）且可执行文件所在目录可写时才支持升级。
-- 下载最多跟随 3 次重定向，每次的地址都按上面的协议规则检查；只接受 `200` 和 `Content-Length`，不支持分块传输；整个下载最长 300 秒。
+| 参数         | 说明                                                         |
+| ------------ | ------------------------------------------------------------ |
+| `upgrade_id` | 必填。服务端分配的任务 ID。此后每条升级事件都原样带回       |
+| `version`    | 必填。新版本号，等于新二进制 `portguard --version` 打印的 `portguard <version>` 中的 `<version>`，也等于新进程 `hello.agent_version` |
+| `arch`       | 必填。`amd64` 或 `arm64`，必须等于本机编译架构，也就是本进程 `hello.arch` |
+| `url`        | 必填。下载地址。会话是 `wss://` 时必须是 `https://`；会话是 `ws://` 时才接受 `http://`。主机必须与 `server.url` 的主机相同 |
+| `sha256`     | 必填。文件的 SHA-256，64 位十六进制，大小写都接受            |
+| `size`       | 必填。文件字节数，1 到 64 MiB，必须等于 HTTP `Content-Length` |
+| `force`      | 可选，默认 `false`。只表示允许重新安装与当前 `agent_version` 相同的版本。不能跳过架构检查，也不能让 `capabilities.upgrade` 为 `false` 的进程执行升级 |
 
-**升级流程：**
+`url` 的 token 是随机 32 字节的 base64url，绑定 `client_id` 和 `upgrade_id`。默认 1 小时后失效，最多下载 3 次。下载接口没有别的凭据。过期、次数用尽或主机不符都是下载失败。
 
-1. 下载到 `<可执行文件>.new`，校验 SHA-256，然后自测：加执行权限后运行 `--version`，输出必须等于 `portguard <version>`，超时 10 秒。
-2. 任一步失败：删除 `.new`，发送 `upgrade_failed`，旧版本继续运行，规则和二进制都不变。
-3. 全部通过后：把当前二进制硬链接为 `.old`（跨文件系统时复制），写入标记文件 `<状态目录>/upgrade.json`，再把 `.new` 原子重命名为可执行文件。然后发送 `shutdown`（`reason: "upgrade"`），以退出码 75 退出。这次退出不删除 nftables 表，规则在重启期间继续生效。
-4. systemd 按 `Restart=on-failure` 在 2 秒后启动新版本。新版本每次启动都在标记文件中累加启动次数，第 4 次启动时判定为反复崩溃并回滚（`stage: start`）。
-5. 新版本第一次 `sync` 成功后确认升级：删除 `.old` 和标记文件，发送 `upgrade_succeeded`。替换后 120 秒内没有成功同步则回滚（`stage: confirm`）。
-6. 回滚：把 `.old` 重命名回可执行文件，标记改为已回滚，以退出码 75 退出。systemd 启动旧版本，旧版本收到 `welcome` 后发送 `upgrade_rolled_back` 并删除标记，不需要等 `sync`。
-7. 新旧版本启动时都整表替换规则，计数器照常累加。
+**立即应答**
 
-客户端事件：
+校验参数后、开始下载之前，客户端回复 `cmd_result`。下载放在会话循环之外，这条连接继续处理心跳和其他消息；升级进行中再收到 `upgrade` 时返回 `unavailable`。
 
-| `event`              | 额外字段                            | 说明                           |
-| -------------------- | ----------------------------------- | ------------------------------ |
-| `upgrade_failed`     | `from`、`to`、`stage`、`error`     | 失败阶段和原因                 |
-| `upgrade_succeeded`  | `from`、`to`                        | 新版本首次同步成功后发送       |
-| `upgrade_rolled_back`| `from`、`to`、`stage`、`error`     | 回滚后由旧版本发送             |
+接受：
 
-- `stage` 可能的值：`download`、`verify`、`selftest`、`install`（重命名失败）、`start`（新版本未起来）、`confirm`（新版本起来了但超时未同步）
-- `shutdown` 事件（已有）带 `reason: "upgrade"` 表示正常的升级退出
-
-示例（下载到升级成功）：
-
-```
-S→C  cmd          {"cmd":"upgrade", "operator":"alice", "args":{"version":"0.2.0", "url":"...", ...}}
-C→S  cmd_result   {"ok":true, "result":{"state":"accepted"}}
-     …… 20 秒后，下载验证完成 ……
-C→S  event        {"event":"shutdown", "reason":"upgrade"}
-     …… 客户端以状态码 75 退出，2 秒后 systemd 重启，新版本 portguard 0.2.0 ……
-C→S  hello        {"agent_version":"0.2.0", ...}
-S→C  welcome      {...}
-S→C  sync         {...}
-C→S  sync_result  {...}
-C→S  event        {"event":"upgrade_succeeded", "from":"0.1.0", "to":"0.2.0"}
+```json
+{ "ok": true, "revision": 45, "messages": [], "result": { "state": "accepted", "upgrade_id": "upg_91" } }
 ```
 
-示例（新版本启动失败，回滚）：
+拒绝时 `ok` 为 `false`，`result` 省略，`error.code` 为：
 
+| `code`             | 何时                                                         |
+| ------------------ | ------------------------------------------------------------ |
+| `invalid_argument` | 缺字段、`url` 协议不对、`sha256` 不是 64 位十六进制、`size` 越界；或者 `force` 不为 `true` 且 `version` 等于当前版本 |
+| `unsupported_arch` | `args.arch` 不是 `amd64`/`arm64`，或不等于本机编译架构       |
+| `unavailable`      | `capabilities.upgrade` 为 `false`，或已有升级在执行、等待确认 |
+
+`capabilities.upgrade` 为 `false` 时，`error.message` 带上 `upgrade_unavailable` 的原文。
+
+**下载和替换**
+
+客户端进入一个阶段时发送 `upgrade_progress`，然后做该阶段的工作。`download` 可以多次发送，用 `bytes` 和 `total` 报告进度。
+
+| `stage`    | 客户端做什么                                                 |
+| ---------- | ------------------------------------------------------------ |
+| `download` | 下载到 `<可执行文件>.new`。最多跟随 3 次重定向，每一次都重新检查协议和主机。只接受 HTTP 200 和 `Content-Length`，不接受分块传输。整个下载最长 300 秒 |
+| `verify`   | 字节数等于 `size`，SHA-256 等于 `sha256`。否则删除 `.new`    |
+| `selftest` | 给 `.new` 加上执行权限，运行 `<文件> --version`，标准输出必须是 `portguard <version>`（版本号与 `args.version` 一致）。超过 10 秒或进程起不来则失败。架构不对的 ELF 会在这里失败 |
+| `install`  | 把当前二进制硬链接为 `<可执行文件>.old`（跨文件系统时复制），写入 `<状态目录>/upgrade.json`，再把 `.new` 原子重命名为可执行文件 |
+
+任一步失败：删除 `.new`，发送 `upgrade_failed`，旧版本继续运行，规则和二进制都不变。
+
+安装成功后发送 `shutdown`，`reason` 为 `upgrade`，并带 `upgrade_id`，然后以退出码 75 退出。这次退出不删除 nftables 表，规则在重启期间继续生效。systemd 按 `Restart=on-failure` 拉起新进程。
+
+**确认和回滚**
+
+标记文件至少记录 `upgrade_id`、`from`、`to`、`sha256`、旧文件路径、阶段、启动次数和确认截止时间。
+
+- 新进程每启动一次，标记里的启动次数加 1。第 4 次启动视为新版本反复崩溃，回滚，`stage` 为 `start`。
+- 新版本第一次 `sync_result` 为 `ok: true` 后确认：删除 `.old` 和标记文件，发送 `upgrade_succeeded`。这是唯一的成功信号。`hello.agent_version` 变成目标版本还不算成功。
+- 新进程启动后 120 秒内没有成功 `sync_result`，回滚，`stage` 为 `confirm`。
+- 回滚把 `.old` 换回可执行文件，标记改为已回滚，再以退出码 75 退出。旧版本收到 `welcome` 后发送 `upgrade_rolled_back`，然后删除标记，不必等 `sync`。
+
+断线时未发出的升级事件留在本地，下次会话在 `welcome` 之后补发。每条都带原来的 `upgrade_id`。
+
+**事件字段**
+
+```json
+{ "event": "upgrade_progress", "upgrade_id": "upg_91", "stage": "download", "bytes": 1048576, "total": 7340032 }
 ```
-     …… 新版本第 3 次启动失败，回滚替换回旧二进制，旧版本 0.1.0 重启 ……
-C→S  hello        {"agent_version":"0.1.0", ...}
-S→C  welcome      {...}
-C→S  event        {"event":"upgrade_rolled_back", "from":"0.1.0", "to":"0.2.0", "stage":"start", "error":"..."}
+
+```json
+{ "event": "upgrade_failed", "upgrade_id": "upg_91", "from": "0.3.0", "to": "0.4.0", "stage": "verify", "error": "sha256 mismatch" }
 ```
+
+```json
+{ "event": "shutdown", "reason": "upgrade", "upgrade_id": "upg_91" }
+```
+
+```json
+{ "event": "upgrade_succeeded", "upgrade_id": "upg_91", "from": "0.3.0", "to": "0.4.0" }
+```
+
+```json
+{ "event": "upgrade_rolled_back", "upgrade_id": "upg_91", "from": "0.3.0", "to": "0.4.0", "stage": "start", "error": "upgrade did not complete" }
+```
+
+`from` 是替换前的 `agent_version`，`to` 是 `args.version`。`upgrade_failed` 和 `upgrade_rolled_back` 的 `stage` 是 `download`、`verify`、`selftest`、`install`、`start`、`confirm` 之一。
+
+服务端按 `upgrade_id` 更新同一条任务，不要求 `from` 与下发时记下的原版本逐字相同：
+
+| 收到 | 任务状态 |
+| ---- | -------- |
+| `cmd_result` 接受 | 已接受，展示 `accepted` |
+| `upgrade_progress` | 仍在进行，展示其中的 `stage` |
+| `shutdown` 且 `reason` 为 `upgrade` | 重启中 |
+| `upgrade_succeeded` | 成功。只有这条把任务标成成功 |
+| `upgrade_failed` 或 `upgrade_rolled_back` | 失败，保留 `stage` 和 `error` |
+| `cmd_result` 拒绝，或 30 秒内没有 `cmd_result` | 失败。30 秒内无应答视为客户端没有执行这条指令 |
+| 已接受后超过下载和确认时限仍无终态事件 | 结果未知，保留最后一次 `stage` |
 
 ## 9. 安全约定
 
@@ -989,9 +1060,13 @@ C→S  event        {"event":"upgrade_rolled_back", "from":"0.1.0", "to":"0.2.0"
 - 同一 MAC 上报的 `machine_id` 或 `hostname` 发生变化时，服务端在后台标记“身份变化”，提示可能被冒充。
 - 管理员撤销批准或删除客户端后，服务端应立即以 `4004` 关闭该 MAC 的在线连接。
 - 服务端校验 `ssh_events` 的字段：`user` 最长 64 字节，`key_fingerprint` 最长 128 字节，IP 和端口格式合法，每批最多 500 条；不合法的事件丢弃并记录日志，其余照常保存和确认。
-- 远程指令不能绕过本地安全约束：`protected_ports` 只能在本地修改，受保护端口不能设为 `deny`；网关 MAC 永远不能加入名单；`force` 只能跳过 pgctl 中同样可以用 `--force` 跳过的确认。
+- 远程指令不能绕过本地安全约束：`protected_ports` 只能在本地修改，受保护端口不能设为 `deny`；网关 MAC 永远不能加入名单。策略指令里的 `force` 只能跳过 pgctl 中同样可以用 `--force` 跳过的确认。升级指令里的 `force` 只允许重新安装同一版本，不能跳过架构检查，也不能让不支持升级的进程执行升级。
 - 客户端校验服务端消息中的所有字段（端口范围、IP/MAC 格式、名单类型、字符串长度）。`comment` 最长 256 字节，单个端口的名单最多 10000 条，超出时返回 `invalid_argument`。
 - 所有远程修改与 pgctl 修改一样写入客户端审计日志，记录 `operator`、`cmd`、`revision` 和修改前后的名单。服务端记录收到的每条 `op`，包括被拒绝的。
+- 远程升级（8.6 节）只校验 sha256，不做签名。sha256 来自服务端，只能发现传输损坏，不能证明文件来源可信：服务端被攻破或下载链路被篡改时，攻击者可以向客户端推送以 root 运行的任意二进制。客户端在替换前必须跑通 `--version` 自测。
+- 强烈建议 `/ws` 和升级下载地址都启用 TLS。客户端拒绝主机与 `server.url` 不同的下载地址，也不跟随跨主机重定向。
+- 下载 token 是一次性凭据：随机 32 字节，绑定 `client_id` 和 `upgrade_id`，过期或用满次数后失效。服务端日志不记录完整 token。
+- 服务端为每次升级写审计：`operator`、客户端、`from_version` / `to_version`、`arch`、结果和失败阶段。
 
 ## 10. 完整会话示例
 
@@ -1027,3 +1102,21 @@ C→S  op           {seq:127, base_revision:43, source:"pgctl", request:{...}}
 S→C  op_ack       {acked_seq:127, revision:45, results:[...]}
 S→C  sync         {revision:45, policy:{...}}       # 合并后以服务端为准
 C→S  sync_result  {ok:true, revision:45}
+     …… 管理员在后台触发升级到 0.4.0 ……
+S→C  cmd          {cmd:"upgrade", operator:"alice",
+                   args:{upgrade_id:"upg_91", version:"0.4.0", arch:"amd64",
+                         url:"https://pg.example.com/download/upgrade/Zq3...",
+                         sha256:"9b1e...", size:7340032, force:false}}
+C→S  cmd_result   {ok:true, revision:45, result:{state:"accepted", upgrade_id:"upg_91"}}
+C→S  event        {event:"upgrade_progress", upgrade_id:"upg_91", stage:"download", bytes:1048576, total:7340032}
+C→S  event        {event:"upgrade_progress", upgrade_id:"upg_91", stage:"verify"}
+C→S  event        {event:"upgrade_progress", upgrade_id:"upg_91", stage:"selftest"}
+C→S  event        {event:"upgrade_progress", upgrade_id:"upg_91", stage:"install"}
+C→S  event        {event:"shutdown", reason:"upgrade", upgrade_id:"upg_91"}
+     …… 进程以退出码 75 退出，systemd 拉起 0.4.0 ……
+C→S  hello        {agent_version:"0.4.0", arch:"amd64", revision:45, ...}
+S→C  welcome      {acked_seq:127, ...}
+S→C  sync         {revision:45, policy:{...}}
+C→S  sync_result  {ok:true, revision:45}
+C→S  event        {event:"upgrade_succeeded", upgrade_id:"upg_91", from:"0.3.0", to:"0.4.0"}
+```

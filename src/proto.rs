@@ -137,6 +137,7 @@ pub enum ErrorCode {
     NotManaged,
     NotFound,
     Unavailable,
+    UnsupportedArch,
     RevisionMismatch,
     NotSynced,
     UnknownType,

@@ -116,6 +116,8 @@ pub struct Capabilities {
 pub struct Hello {
     pub protocol: u32,
     pub agent_version: String,
+    /// Build target: `amd64` or `arm64` (empty on other targets).
+    pub arch: String,
     pub hostname: String,
     /// MAC of the interface holding `client_ip`; the server's client key.
     pub mac: String,
@@ -305,12 +307,14 @@ pub struct CmdData {
     pub args: Value,
 }
 
-/// `cmd upgrade` args (protocol.md 8.x). Remote-only: there is no pgctl
+/// `cmd upgrade` args (protocol.md 8.6). Remote-only: there is no pgctl
 /// `Request` variant because an upgrade is not a policy operation.
+/// Unknown fields are ignored so the server can add new ones.
 #[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct UpgradeArgs {
+    pub upgrade_id: String,
     pub version: String,
+    pub arch: String,
     pub url: String,
     pub sha256: String,
     pub size: u64,
@@ -320,7 +324,16 @@ pub struct UpgradeArgs {
 
 impl UpgradeArgs {
     /// Check fields; `allow_http` when the session itself is `ws://`.
-    pub fn validate(&self, allow_http: bool, max_size: u64) -> Result<(), String> {
+    /// `server_host` is the host of `server.url`; the download must use it.
+    pub fn validate(
+        &self,
+        allow_http: bool,
+        max_size: u64,
+        server_host: &str,
+    ) -> Result<(), String> {
+        if self.upgrade_id.trim().is_empty() {
+            return Err("upgrade_id must not be empty".into());
+        }
         if self.version.trim().is_empty() {
             return Err("version must not be empty".into());
         }
@@ -331,6 +344,12 @@ impl UpgradeArgs {
             } else {
                 "url must use https://".into()
             });
+        }
+        let host = super::http::host_of(&self.url).map_err(|e| format!("url: {e:#}"))?;
+        if host != server_host {
+            return Err(format!(
+                "url host {host} does not match server host {server_host}"
+            ));
         }
         if self.sha256.len() != 64 || !self.sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err("sha256 must be 64 hex characters".into());
@@ -591,6 +610,7 @@ mod tests {
         let h = Hello {
             protocol: PROTOCOL,
             agent_version: "x".into(),
+            arch: "amd64".into(),
             hostname: "h".into(),
             mac: "00:16:3e:01:02:03".into(),
             client_ip: "10.0.0.5".into(),
@@ -611,10 +631,62 @@ mod tests {
         };
         let v = serde_json::to_value(&h).unwrap();
         assert_eq!(v["mac"], "00:16:3e:01:02:03");
+        assert_eq!(v["arch"], "amd64");
         assert_eq!(v["ssh_last_seq"], 3);
         assert_eq!(v["capabilities"]["procs_report"], true);
         assert_eq!(v["capabilities"]["ssh_audit_unavailable"], "no journald");
         assert!(v.get("token").is_none());
+    }
+
+    fn upgrade_args(extra: serde_json::Value) -> serde_json::Value {
+        let mut v = serde_json::json!({
+            "upgrade_id": "upg_1",
+            "version": "0.4.0",
+            "arch": "amd64",
+            "url": "https://pg.example.com/download/upgrade/t",
+            "sha256": "a".repeat(64),
+            "size": 10,
+        });
+        for (k, x) in extra.as_object().unwrap() {
+            v[k] = x.clone();
+        }
+        v
+    }
+
+    #[test]
+    fn upgrade_args_ignore_unknown_fields() {
+        let a: UpgradeArgs =
+            serde_json::from_value(upgrade_args(serde_json::json!({"future": 1}))).unwrap();
+        assert_eq!(a.upgrade_id, "upg_1");
+        assert!(!a.force);
+        assert!(a.validate(false, 100, "pg.example.com").is_ok());
+    }
+
+    #[test]
+    fn upgrade_args_require_id_and_arch() {
+        let mut v = upgrade_args(serde_json::json!({}));
+        v.as_object_mut().unwrap().remove("arch");
+        assert!(serde_json::from_value::<UpgradeArgs>(v).is_err());
+        let a: UpgradeArgs =
+            serde_json::from_value(upgrade_args(serde_json::json!({"upgrade_id": " "}))).unwrap();
+        assert!(a.validate(false, 100, "pg.example.com").is_err());
+    }
+
+    #[test]
+    fn upgrade_url_host_must_match_server() {
+        let a: UpgradeArgs = serde_json::from_value(upgrade_args(
+            serde_json::json!({"url": "https://PG.example.com:8443/x"}),
+        ))
+        .unwrap();
+        assert!(a.validate(false, 100, "pg.example.com").is_ok());
+        let e = a.validate(false, 100, "other.example.com").unwrap_err();
+        assert!(e.contains("does not match"), "{e}");
+        let a: UpgradeArgs = serde_json::from_value(upgrade_args(
+            serde_json::json!({"url": "http://pg.example.com/x"}),
+        ))
+        .unwrap();
+        assert!(a.validate(false, 100, "pg.example.com").is_err());
+        assert!(a.validate(true, 100, "pg.example.com").is_ok());
     }
 
     #[test]

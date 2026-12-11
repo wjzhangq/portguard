@@ -1,4 +1,4 @@
-//! Server-triggered upgrade with rollback (protocol.md 8.x).
+//! Server-triggered upgrade with rollback (protocol.md 8.6).
 //!
 //! Old process: download to `<exe>.new`, verify sha256, run `--version`,
 //! hard-link `<exe>` to `<exe>.old`, write the marker, rename `.new` over
@@ -6,7 +6,8 @@
 //! New process: [`Upgrade::on_start`] counts starts (more than 3 rolls back),
 //! the first successful sync calls [`Upgrade::confirm`], and a missed
 //! confirmation deadline rolls back. The restored old binary reports
-//! `upgrade_rolled_back` after its next welcome.
+//! `upgrade_rolled_back` after its next welcome. Every event carries the
+//! server's `upgrade_id`.
 
 use super::msg::{ErrorObj, Event, UpgradeArgs};
 use super::store::write_atomic;
@@ -32,6 +33,17 @@ const CONFIRM_SECS: i64 = 120;
 const MAX_STARTS: u32 = 3;
 /// Version of the running binary.
 pub const VERSION: &str = env!("PORTGUARD_VERSION");
+/// `hello.arch` of this build; `None` on targets the server cannot upgrade.
+pub const ARCH: Option<&str> = if cfg!(target_arch = "x86_64") {
+    Some("amd64")
+} else if cfg!(target_arch = "aarch64") {
+    Some("arm64")
+} else {
+    None
+};
+/// Report download progress at most this often (bytes or time).
+const PROGRESS_BYTES: u64 = 1024 * 1024;
+const PROGRESS_EVERY: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -43,6 +55,9 @@ pub enum Phase {
 /// `<state_dir>/upgrade.json`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Marker {
+    /// Empty in markers written before `upgrade_id` existed.
+    #[serde(default)]
+    pub upgrade_id: String,
     pub from: String,
     pub to: String,
     pub sha256: String,
@@ -97,6 +112,8 @@ pub enum Start {
 struct Inner {
     busy: bool,
     marker: Option<Marker>,
+    /// `upgrade_id` of the upgrade or rollback this process exits for.
+    exit_id: Option<String>,
 }
 
 /// Upgrade state shared by the daemon and the remote session.
@@ -141,7 +158,9 @@ impl Upgrade {
         let (paths, why) = match exe {
             Err(e) => (None, Some(format!("cannot resolve executable: {e}"))),
             Ok(exe) => {
-                let why = if std::env::var_os("INVOCATION_ID").is_none() {
+                let why = if ARCH.is_none() {
+                    Some("unsupported architecture".to_string())
+                } else if std::env::var_os("INVOCATION_ID").is_none() {
                     Some("not running under systemd".to_string())
                 } else if !exe.parent().is_some_and(writable) {
                     Some("executable directory is not writable".to_string())
@@ -194,8 +213,33 @@ impl Upgrade {
     }
 
     fn push(&self, ev: Event) {
-        self.outbox.lock().unwrap().push(ev);
+        let mut q = self.outbox.lock().unwrap();
+        // Keep only the newest download progress so a long disconnect
+        // does not pile up progress events.
+        if is_download_progress(&ev) {
+            q.retain(|e| {
+                !is_download_progress(e) || e.extra.get("upgrade_id") != ev.extra.get("upgrade_id")
+            });
+        }
+        q.push(ev);
+        drop(q);
         self.notify.notify_one();
+    }
+
+    /// `event shutdown`; carries the `upgrade_id` when exiting for an
+    /// upgrade or rollback.
+    pub fn shutdown_event(&self, reason: &str) -> Event {
+        let mut extra = serde_json::Map::new();
+        extra.insert("reason".into(), reason.into());
+        if reason == "upgrade" || reason == "rollback" {
+            if let Some(id) = self.inner.lock().unwrap().exit_id.clone() {
+                extra.insert("upgrade_id".into(), id.into());
+            }
+        }
+        Event {
+            event: "shutdown".into(),
+            extra,
+        }
     }
 
     /// Take the queued events.
@@ -209,6 +253,11 @@ impl Upgrade {
         evs.append(&mut q);
         *q = evs;
     }
+}
+
+fn is_download_progress(e: &Event) -> bool {
+    e.event == "upgrade_progress"
+        && e.extra.get("stage").and_then(|v| v.as_str()) == Some("download")
 }
 
 fn fsync_dir(dir: &Path) -> Result<()> {
@@ -245,6 +294,7 @@ impl Upgrade {
                     );
                     let err = format!("did not stay up after {MAX_STARTS} starts");
                     return if self.rollback(&m, "start", &err) {
+                        self.inner.lock().unwrap().exit_id = Some(m.upgrade_id.clone());
                         Start::Exit
                     } else {
                         Start::Run
@@ -252,6 +302,8 @@ impl Upgrade {
                 }
                 let mut updated = m.clone();
                 updated.starts = starts;
+                // The confirmation window counts from this start.
+                updated.deadline = Utc::now() + chrono::Duration::seconds(CONFIRM_SECS);
                 if let Err(e) = self.save(&updated) {
                     tracing::error!("upgrade: cannot update marker: {e:#}");
                 }
@@ -296,33 +348,48 @@ impl Upgrade {
         }
     }
 
-    /// Take the pending `upgrade_rolled_back` event if one is waiting.
-    pub fn take_rolled_back(&self) -> Option<Event> {
-        let mut g = self.inner.lock().unwrap();
-        let m = g.marker.take()?;
-        if m.phase != Phase::RolledBack {
-            g.marker = Some(m);
-            return None;
-        }
-        self.remove_marker();
-        Some(rollback_event(&m))
+    /// The pending `upgrade_rolled_back` event, if one is waiting. The
+    /// marker stays until [`Upgrade::ack_rolled_back`], so a failed send is
+    /// retried after the next welcome.
+    pub fn rolled_back_event(&self) -> Option<Event> {
+        let g = self.inner.lock().unwrap();
+        let m = g.marker.as_ref()?;
+        (m.phase == Phase::RolledBack).then(|| rollback_event(m))
     }
 
-    /// Called by the session once it first syncs. Clears the marker.
-    pub fn confirm(&self) -> Option<Event> {
+    /// The rollback event was sent: delete the marker.
+    pub fn ack_rolled_back(&self) {
         let mut g = self.inner.lock().unwrap();
-        let m = g.marker.as_ref()?;
-        if m.phase != Phase::Pending || m.to != VERSION {
-            return None;
+        if g.marker
+            .as_ref()
+            .is_some_and(|m| m.phase == Phase::RolledBack)
+        {
+            g.marker = None;
+            self.remove_marker();
         }
-        let (from, to) = (m.from.clone(), m.to.clone());
+    }
+
+    /// Called by the session after its first successful `sync_result`.
+    /// Clears the marker and queues `upgrade_succeeded`; returns whether
+    /// an upgrade was confirmed.
+    pub fn confirm(&self) -> bool {
+        let mut g = self.inner.lock().unwrap();
+        let Some(m) = g.marker.as_ref() else {
+            return false;
+        };
+        if m.phase != Phase::Pending || m.to != VERSION {
+            return false;
+        }
+        let ev = success_event(&m.upgrade_id, &m.from, &m.to);
         tracing::info!("upgrade to {VERSION} confirmed");
         self.remove_marker();
         if let Some(p) = &self.paths {
             let _ = fs::remove_file(&p.old);
         }
         g.marker = None;
-        Some(success_event(&from, &to))
+        drop(g);
+        self.push(ev);
+        true
     }
 
     /// Start the confirm-deadline timer (runs in the daemon, so it fires even
@@ -355,7 +422,8 @@ impl Upgrade {
                 "confirm",
                 &format!("not confirmed within {CONFIRM_SECS} s"),
             ) {
-                let _ = self.exit.send(Some("rollback"));
+                self.inner.lock().unwrap().exit_id = Some(m.upgrade_id.clone());
+                self.exit.send_replace(Some("rollback"));
             }
         });
     }
@@ -391,16 +459,32 @@ impl Upgrade {
         rb
     }
 
-    /// Validate `args` and start the download in the background. Failures
-    /// are queued as `upgrade_failed` events; success makes the daemon exit.
-    pub fn begin(self: &Arc<Self>, args: UpgradeArgs, allow_http: bool) -> Result<(), ErrorObj> {
+    /// Validate `args` and start the download in the background. Returns the
+    /// accepted `upgrade_id`. Failures are queued as `upgrade_failed` events;
+    /// success makes the daemon exit. `server_host` is the `server.url` host.
+    pub fn begin(
+        self: &Arc<Self>,
+        args: UpgradeArgs,
+        allow_http: bool,
+        server_host: &str,
+    ) -> Result<String, ErrorObj> {
         if let Some(why) = &self.unavailable {
             return Err(ErrorObj::new(
                 ErrorCode::Unavailable,
                 format!("upgrade unavailable: {why}"),
             ));
         }
-        args.validate(allow_http, MAX_SIZE)
+        if ARCH != Some(args.arch.as_str()) {
+            return Err(ErrorObj::new(
+                ErrorCode::UnsupportedArch,
+                format!(
+                    "arch {} does not match this build ({})",
+                    args.arch,
+                    ARCH.unwrap_or("unknown")
+                ),
+            ));
+        }
+        args.validate(allow_http, MAX_SIZE, server_host)
             .map_err(|e| ErrorObj::new(ErrorCode::InvalidArgument, e))?;
         if !args.force && args.version == VERSION {
             return Err(ErrorObj::new(
@@ -424,29 +508,55 @@ impl Upgrade {
             }
             g.busy = true;
         }
+        let id = args.upgrade_id.clone();
+        let host = server_host.to_string();
         let this = self.clone();
         tokio::spawn(async move {
-            let to = args.version.clone();
-            tracing::info!("upgrade to {to}: downloading {}", args.url);
-            let r = this.run_upgrade(p, args, allow_http).await;
+            let (id, to) = (args.upgrade_id.clone(), args.version.clone());
+            // The url holds a one-time token: log the host only.
+            tracing::info!("upgrade {id} to {to}: downloading from {host}");
+            let r = this.run_upgrade(p, args, allow_http, &host).await;
             this.inner.lock().unwrap().busy = false;
             match r {
-                Ok(()) => tracing::info!("upgrade to {to}: installed, restarting"),
+                Ok(()) => tracing::info!("upgrade {id} to {to}: installed, restarting"),
                 Err((stage, msg)) => {
-                    tracing::error!("upgrade to {to} failed at {stage}: {msg}");
-                    this.push(failure_event(VERSION, &to, stage, &msg));
+                    tracing::error!("upgrade {id} to {to} failed at {stage}: {msg}");
+                    this.push(failure_event(&id, VERSION, &to, stage, &msg));
                 }
             }
         });
-        Ok(())
+        Ok(id)
     }
 
+    fn progress(&self, id: &str, stage: &str) {
+        self.push(progress_event(id, stage, None));
+    }
+    /// Run every stage; on failure delete `<exe>.new` so the old binary and
+    /// rules stay as they were.
     async fn run_upgrade(
         &self,
         p: Paths,
         args: UpgradeArgs,
         allow_http: bool,
+        host: &str,
     ) -> Result<(), StepError> {
+        let new = p.new.clone();
+        let r = self.stages(p, args, allow_http, host).await;
+        if r.is_err() {
+            let _ = fs::remove_file(&new);
+        }
+        r
+    }
+
+    async fn stages(
+        &self,
+        p: Paths,
+        args: UpgradeArgs,
+        allow_http: bool,
+        host: &str,
+    ) -> Result<(), StepError> {
+        let id = args.upgrade_id.as_str();
+        self.push(progress_event(id, "download", Some((0, args.size))));
         let _ = fs::remove_file(&p.new);
         let mut f = OpenOptions::new()
             .create_new(true)
@@ -455,47 +565,64 @@ impl Upgrade {
             .open(&p.new)
             .map_err(|e| ("download", format!("create {}: {e}", p.new.display())))?;
         let mut hasher = sha2::Sha256::new();
+        let (mut sent_bytes, mut sent_at) = (0u64, std::time::Instant::now());
+        let mut report = |bytes: u64, total: u64| {
+            let done = bytes == total;
+            if done || bytes - sent_bytes >= PROGRESS_BYTES || sent_at.elapsed() >= PROGRESS_EVERY {
+                if bytes != sent_bytes || done {
+                    self.push(progress_event(id, "download", Some((bytes, total))));
+                }
+                (sent_bytes, sent_at) = (bytes, std::time::Instant::now());
+            }
+        };
         let r = tokio::time::timeout(
             DOWNLOAD_TIMEOUT,
-            super::http::download(&args.url, args.size, &mut f, &mut hasher, allow_http),
+            super::http::download(
+                &args.url,
+                args.size,
+                &mut f,
+                &mut hasher,
+                allow_http,
+                host,
+                &mut report,
+            ),
         )
         .await;
         drop(f);
         match r {
-            Err(_) => {
-                let _ = fs::remove_file(&p.new);
-                return Err(("download", format!("timed out after {DOWNLOAD_TIMEOUT:?}")));
-            }
-            Ok(Err(e)) => {
-                let _ = fs::remove_file(&p.new);
-                return Err(("download", format!("{e:#}")));
-            }
+            Err(_) => return Err(("download", format!("timed out after {DOWNLOAD_TIMEOUT:?}"))),
+            Ok(Err(e)) => return Err(("download", format!("{e:#}"))),
             Ok(Ok(_)) => {}
+        }
+        self.progress(id, "verify");
+        let size = fs::metadata(&p.new).map(|m| m.len()).unwrap_or(0);
+        if size != args.size {
+            return Err((
+                "verify",
+                format!("size mismatch: expected {}, got {size}", args.size),
+            ));
         }
         let hash = format!("{:x}", hasher.finalize());
         if !hash.eq_ignore_ascii_case(&args.sha256) {
-            let _ = fs::remove_file(&p.new);
             return Err((
                 "verify",
                 format!("sha256 mismatch: expected {}, got {hash}", args.sha256),
             ));
         }
+        self.progress(id, "selftest");
         fs::set_permissions(&p.new, std::fs::Permissions::from_mode(0o755))
-            .map_err(|e| ("install", format!("chmod: {e}")))?;
+            .map_err(|e| ("selftest", format!("chmod: {e}")))?;
         let bin = p.new.clone();
         let output = tokio::task::spawn_blocking(move || selftest(&bin))
             .await
             .expect("selftest task panicked")
-            .map_err(|e| {
-                let _ = fs::remove_file(&p.new);
-                ("selftest", e)
-            })?;
+            .map_err(|e| ("selftest", e))?;
         let stdout = String::from_utf8_lossy(&output);
         let expected = format!("portguard {}", args.version);
         if stdout.trim() != expected {
-            let _ = fs::remove_file(&p.new);
             return Err(("selftest", format!("output: {}", stdout.trim())));
         }
+        self.progress(id, "install");
         let _ = fs::remove_file(&p.old);
         if let Err(e) = fs::hard_link(&p.exe, &p.old) {
             if e.raw_os_error() == Some(libc::EXDEV) {
@@ -506,8 +633,10 @@ impl Upgrade {
                 return Err(("install", format!("backup link: {e}")));
             }
         }
+        // Placeholder: the new process resets it when it starts.
         let deadline = Utc::now() + chrono::Duration::seconds(CONFIRM_SECS);
         let marker = Marker {
+            upgrade_id: args.upgrade_id.clone(),
             from: VERSION.to_string(),
             to: args.version.clone(),
             sha256: args.sha256,
@@ -527,8 +656,12 @@ impl Upgrade {
             self.remove_marker();
             ("install", format!("rename: {e}"))
         })?;
-        self.inner.lock().unwrap().marker = Some(marker);
-        let _ = self.exit.send(Some("upgrade"));
+        {
+            let mut g = self.inner.lock().unwrap();
+            g.marker = Some(marker);
+            g.exit_id = Some(args.upgrade_id.clone());
+        }
+        self.exit.send_replace(Some("upgrade"));
         Ok(())
     }
 }
@@ -569,42 +702,57 @@ fn selftest(bin: &Path) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-fn failure_event(from: &str, to: &str, stage: &str, error: &str) -> Event {
+fn upgrade_event(name: &str, id: &str, fields: &[(&str, &str)]) -> Event {
     let mut e = serde_json::Map::new();
-    e.insert("from".into(), from.into());
-    e.insert("to".into(), to.into());
-    e.insert("stage".into(), stage.into());
-    e.insert("error".into(), error.into());
+    e.insert("upgrade_id".into(), id.into());
+    for (k, v) in fields {
+        e.insert((*k).into(), (*v).into());
+    }
     Event {
-        event: "upgrade_failed".into(),
+        event: name.into(),
         extra: e,
     }
 }
 
-fn success_event(from: &str, to: &str) -> Event {
-    let mut e = serde_json::Map::new();
-    e.insert("from".into(), from.into());
-    e.insert("to".into(), to.into());
-    Event {
-        event: "upgrade_succeeded".into(),
-        extra: e,
+fn progress_event(id: &str, stage: &str, bytes: Option<(u64, u64)>) -> Event {
+    let mut ev = upgrade_event("upgrade_progress", id, &[("stage", stage)]);
+    if let Some((b, t)) = bytes {
+        ev.extra.insert("bytes".into(), b.into());
+        ev.extra.insert("total".into(), t.into());
     }
+    ev
+}
+
+fn failure_event(id: &str, from: &str, to: &str, stage: &str, error: &str) -> Event {
+    upgrade_event(
+        "upgrade_failed",
+        id,
+        &[
+            ("from", from),
+            ("to", to),
+            ("stage", stage),
+            ("error", error),
+        ],
+    )
+}
+
+fn success_event(id: &str, from: &str, to: &str) -> Event {
+    upgrade_event("upgrade_succeeded", id, &[("from", from), ("to", to)])
 }
 
 fn rollback_event(m: &Marker) -> Event {
-    let mut e = serde_json::Map::new();
-    e.insert("from".into(), m.from.clone().into());
-    e.insert("to".into(), m.to.clone().into());
+    let mut ev = upgrade_event(
+        "upgrade_rolled_back",
+        &m.upgrade_id,
+        &[("from", &m.from), ("to", &m.to)],
+    );
     if let Some(s) = &m.stage {
-        e.insert("stage".into(), s.clone().into());
+        ev.extra.insert("stage".into(), s.clone().into());
     }
     if let Some(err) = &m.error {
-        e.insert("error".into(), err.clone().into());
+        ev.extra.insert("error".into(), err.clone().into());
     }
-    Event {
-        event: "upgrade_rolled_back".into(),
-        extra: e,
-    }
+    ev
 }
 
 #[cfg(test)]
@@ -630,6 +778,7 @@ mod tests {
         touch(&old, "#!/bin/sh\necho portguard 0.0.9");
         fs::set_permissions(&old, fs::Permissions::from_mode(0o755)).unwrap();
         let m = Marker {
+            upgrade_id: "upg_t".into(),
             from: "0.0.9".into(),
             to: VERSION.into(),
             sha256: "abc".into(),
@@ -663,6 +812,7 @@ mod tests {
         touch(&exe, "");
         let p = Paths::of(exe.clone());
         let m = Marker {
+            upgrade_id: "upg_t".into(),
             from: "0.0.8".into(),
             to: "0.0.9".into(),
             sha256: "def".into(),
@@ -692,6 +842,7 @@ mod tests {
         touch(&exe, "");
         let p = Paths::of(exe.clone());
         let m = Marker {
+            upgrade_id: "upg_t".into(),
             from: VERSION.into(),
             to: "9.9.9".into(),
             sha256: "ghi".into(),
@@ -711,9 +862,18 @@ mod tests {
         let g = u.inner.lock().unwrap();
         assert!(g.marker.is_some());
         drop(g);
-        let ev = u.take_rolled_back();
-        assert!(ev.is_some());
-        let ev = ev.unwrap();
+        let ev = u.rolled_back_event().expect("rollback event");
+        assert!(
+            d.path().join("upgrade.json").exists(),
+            "marker kept until the event is sent"
+        );
+        assert_eq!(u.rolled_back_event().unwrap().event, ev.event, "retried");
+        u.ack_rolled_back();
+        assert!(u.rolled_back_event().is_none());
+        assert_eq!(
+            ev.extra.get("upgrade_id").and_then(|v| v.as_str()),
+            Some("upg_t")
+        );
         assert_eq!(ev.event, "upgrade_rolled_back");
         assert_eq!(ev.extra.get("from").and_then(|v| v.as_str()), Some(VERSION));
         assert_eq!(ev.extra.get("to").and_then(|v| v.as_str()), Some("9.9.9"));
@@ -736,6 +896,7 @@ mod tests {
         let p = Paths::of(exe.clone());
         touch(&p.old, "copy");
         let m = Marker {
+            upgrade_id: "upg_t".into(),
             from: VERSION.into(),
             to: "9.9.9".into(),
             sha256: "jkl".into(),
@@ -750,11 +911,103 @@ mod tests {
         u.save(&m).unwrap();
         assert_eq!(u.on_start(), Start::Run);
         assert!(!p.old.exists(), "stale old removed");
-        let ev = u.take_rolled_back().expect("rollback reported");
+        let ev = u.rolled_back_event().expect("rollback reported");
+        u.ack_rolled_back();
         assert_eq!(
             ev.extra.get("stage").and_then(|v| v.as_str()),
             Some("install")
         );
         assert!(!d.path().join("upgrade.json").exists(), "marker deleted");
+    }
+
+    #[test]
+    fn start_resets_confirm_deadline() {
+        let d = tempdir();
+        let exe = d.path().join("portguard");
+        touch(&exe, "");
+        let m = Marker {
+            upgrade_id: "upg_d".into(),
+            from: "0.0.9".into(),
+            to: VERSION.into(),
+            sha256: "abc".into(),
+            old_path: Paths::of(exe.clone()).old,
+            phase: Phase::Pending,
+            starts: 0,
+            deadline: Utc::now() - chrono::Duration::seconds(3600),
+            stage: None,
+            error: None,
+        };
+        let u = Upgrade::with_exe(d.path(), &exe);
+        u.save(&m).unwrap();
+        assert_eq!(u.on_start(), Start::Run);
+        let saved: Marker =
+            serde_json::from_slice(&fs::read(d.path().join("upgrade.json")).unwrap()).unwrap();
+        assert_eq!(saved.starts, 1);
+        assert!(saved.deadline > Utc::now() + chrono::Duration::seconds(CONFIRM_SECS - 10));
+    }
+
+    #[test]
+    fn confirm_queues_success_with_id() {
+        let d = tempdir();
+        let exe = d.path().join("portguard");
+        touch(&exe, "");
+        let old = Paths::of(exe.clone()).old;
+        touch(&old, "old");
+        let m = Marker {
+            upgrade_id: "upg_c".into(),
+            from: "0.0.9".into(),
+            to: VERSION.into(),
+            sha256: "abc".into(),
+            old_path: old.clone(),
+            phase: Phase::Pending,
+            starts: 0,
+            deadline: Utc::now(),
+            stage: None,
+            error: None,
+        };
+        let u = Upgrade::with_exe(d.path(), &exe);
+        u.save(&m).unwrap();
+        u.on_start();
+        assert!(u.confirm());
+        assert!(!u.confirm(), "confirmed once");
+        let evs = u.drain();
+        assert_eq!(evs.len(), 1);
+        assert_eq!(evs[0].event, "upgrade_succeeded");
+        assert_eq!(evs[0].extra["upgrade_id"], "upg_c");
+        assert!(!old.exists());
+        assert!(!d.path().join("upgrade.json").exists());
+    }
+
+    #[test]
+    fn legacy_marker_without_id_parses() {
+        let json = r#"{"from":"0.1.0","to":"0.2.0","sha256":"x","old_path":"/x.old",
+            "phase":"pending","starts":1,"deadline":"2026-01-01T00:00:00Z"}"#;
+        let m: Marker = serde_json::from_str(json).unwrap();
+        assert_eq!(m.upgrade_id, "");
+    }
+
+    #[test]
+    fn download_progress_is_coalesced() {
+        let u = Upgrade::disabled("test");
+        u.push(progress_event("a", "download", Some((0, 10))));
+        u.push(progress_event("a", "download", Some((5, 10))));
+        u.push(progress_event("a", "verify", None));
+        let evs = u.drain();
+        assert_eq!(evs.len(), 2);
+        assert_eq!(evs[0].extra["bytes"], 5);
+        assert_eq!(evs[1].extra["stage"], "verify");
+    }
+
+    #[test]
+    fn shutdown_event_carries_upgrade_id() {
+        let u = Upgrade::disabled("test");
+        u.inner.lock().unwrap().exit_id = Some("upg_s".into());
+        let ev = u.shutdown_event("upgrade");
+        assert_eq!(ev.extra["upgrade_id"], "upg_s");
+        assert!(u
+            .shutdown_event("sigterm")
+            .extra
+            .get("upgrade_id")
+            .is_none());
     }
 }
