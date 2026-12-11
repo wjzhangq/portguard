@@ -65,14 +65,14 @@ server:
 | S → C | `welcome`      | 否            | 确认会话，下发运行参数                |
 | S → C | `sync`         | `sync_result` | 下发完整策略，客户端整体替换          |
 | C → S | `sync_result`  | 否            | 策略应用结果                          |
-| S → C | `cmd`          | `cmd_result`  | 单条指令（查询或修改）                |
+| S → C | `cmd`          | `cmd_result`  | 单条指令（查询、修改或升级） |
 | C → S | `cmd_result`   | 否            | 指令执行结果                          |
 | C → S | `op`           | `op_ack`      | 本地操作（pgctl、reload）同步到服务端 |
 | S → C | `op_ack`       | 否            | 服务端确认已记录本地操作              |
 | C → S | `ports_report` | 否            | 端口信息全量上报                      |
 | C → S | `procs_report` | 否            | 进程信息全量上报                      |
 | C → S | `stats_report` | 否            | 流量统计上报                          |
-| C → S | `event`        | 否            | 客户端事件（如采样不可用）            |
+| C → S | `event`        | 否            | 客户端事件（如采样不可用、升级状态），见 7.3 节 |
 | C → S | `ssh_events`   | `ssh_ack`     | SSH 登录事件批量上报，见 7.5 节       |
 | S → C | `ssh_ack`      | 否            | 服务端确认已记录 SSH 事件             |
 | 双向  | `error`        | 否            | 协议级错误，通常随后关闭连接          |
@@ -174,7 +174,8 @@ server:
       "conntrack": true,
       "rule_hits": true,
       "procs_report": true,
-      "ssh_audit": true
+      "ssh_audit": true,
+      "upgrade": true
     },
     "protected_ports": [22]
   }
@@ -197,6 +198,7 @@ server:
 | `capabilities.procs_report` | 是否主动发送 `procs_report`，见 7.4 节                  |
 | `ssh_last_seq`          | 本地 SSH 事件日志中最大的序号；没有过事件为 `0`，见 7.5 节   |
 | `capabilities.ssh_audit` | 能否采集 SSH 登录事件；不能时附带 `ssh_audit_unavailable` 字符串说明原因 |
+| `capabilities.upgrade`  | 能否接受远程升级指令，见 8.6 节；不能时附带 `upgrade_unavailable` 字符串说明原因 |
 | `protected_ports`       | 本地配置的受保护端口，只读                                   |
 
 ### 3.2 `welcome`
@@ -895,6 +897,90 @@ pgctl 的修改类命令和 `pgctl reload` 执行成功后，立即在本地生�
 - 指定的 `port` 没有找到进程时，`procs` 为空数组，`ok` 仍为 `true`，`messages` 中带提示。常见原因是 Docker 以 `userland-proxy: false` 运行，端口只通过 DNAT 转发，`/proc` 中看不到对应关系。
 - 进程名只是 `/proc` 中的快照，进程可能在扫描期间退出；客户端跳过已退出的进程，不报错。
 - 不提供容器名称（需要调用 docker API），只返回短 ID。
+
+### 8.6 升级客户端
+
+服务端可以让客户端下载新版本二进制并替换自身。`upgrade` 只能由服务端下发，没有对应的 pgctl 指令：它不修改策略，不属于共用的指令集，也不写入操作日志。
+
+请求：
+
+```json
+{
+  "type": "cmd",
+  "id": "c-30",
+  "ts": "2026-12-11T08:00:00Z",
+  "data": {
+    "cmd": "upgrade",
+    "operator": "alice",
+    "args": {
+      "version": "0.2.0",
+      "url": "https://releases.example.com/portguard-0.2.0-x86_64-musl",
+      "sha256": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+      "size": 7340032,
+      "force": false
+    }
+  }
+}
+```
+
+| 参数      | 说明                                                         |
+| --------- | ------------------------------------------------------------ |
+| `version` | 必填。新版本号，与新二进制 `--version` 输出中的版本一致      |
+| `url`     | 必填。下载地址，必须是 `https://`；只有会话本身是 `ws://` 时才接受 `http://` |
+| `sha256`  | 必填。二进制的 SHA-256，64 位十六进制                        |
+| `size`    | 必填。二进制字节数，最大 64 MiB，必须等于 HTTP 应答的 `Content-Length` |
+| `force`   | 可选，默认 `false`。`version` 等于当前版本时必须为 `true` 才执行（重新安装） |
+
+- 不需要 `revision`，`sync` 之前也可以下发。
+- 客户端校验参数后立即应答 `{"ok": true, "result": {"state": "accepted"}}`，下载在后台进行，会话照常工作。结果通过事件上报。
+- 参数不合法时返回 `invalid_argument`。`capabilities.upgrade` 为 `false`、已有升级在进行或等待确认时返回 `unavailable`。
+- 客户端只有在 systemd 下运行（存在 `INVOCATION_ID`）且可执行文件所在目录可写时才支持升级。
+- 下载最多跟随 3 次重定向，每次的地址都按上面的协议规则检查；只接受 `200` 和 `Content-Length`，不支持分块传输；整个下载最长 300 秒。
+
+**升级流程：**
+
+1. 下载到 `<可执行文件>.new`，校验 SHA-256，然后自测：加执行权限后运行 `--version`，输出必须等于 `portguard <version>`，超时 10 秒。
+2. 任一步失败：删除 `.new`，发送 `upgrade_failed`，旧版本继续运行，规则和二进制都不变。
+3. 全部通过后：把当前二进制硬链接为 `.old`（跨文件系统时复制），写入标记文件 `<状态目录>/upgrade.json`，再把 `.new` 原子重命名为可执行文件。然后发送 `shutdown`（`reason: "upgrade"`），以退出码 75 退出。这次退出不删除 nftables 表，规则在重启期间继续生效。
+4. systemd 按 `Restart=on-failure` 在 2 秒后启动新版本。新版本每次启动都在标记文件中累加启动次数，第 4 次启动时判定为反复崩溃并回滚（`stage: start`）。
+5. 新版本第一次 `sync` 成功后确认升级：删除 `.old` 和标记文件，发送 `upgrade_succeeded`。替换后 120 秒内没有成功同步则回滚（`stage: confirm`）。
+6. 回滚：把 `.old` 重命名回可执行文件，标记改为已回滚，以退出码 75 退出。systemd 启动旧版本，旧版本收到 `welcome` 后发送 `upgrade_rolled_back` 并删除标记，不需要等 `sync`。
+7. 新旧版本启动时都整表替换规则，计数器照常累加。
+
+客户端事件：
+
+| `event`              | 额外字段                            | 说明                           |
+| -------------------- | ----------------------------------- | ------------------------------ |
+| `upgrade_failed`     | `from`、`to`、`stage`、`error`     | 失败阶段和原因                 |
+| `upgrade_succeeded`  | `from`、`to`                        | 新版本首次同步成功后发送       |
+| `upgrade_rolled_back`| `from`、`to`、`stage`、`error`     | 回滚后由旧版本发送             |
+
+- `stage` 可能的值：`download`、`verify`、`selftest`、`install`（重命名失败）、`start`（新版本未起来）、`confirm`（新版本起来了但超时未同步）
+- `shutdown` 事件（已有）带 `reason: "upgrade"` 表示正常的升级退出
+
+示例（下载到升级成功）：
+
+```
+S→C  cmd          {"cmd":"upgrade", "operator":"alice", "args":{"version":"0.2.0", "url":"...", ...}}
+C→S  cmd_result   {"ok":true, "result":{"state":"accepted"}}
+     …… 20 秒后，下载验证完成 ……
+C→S  event        {"event":"shutdown", "reason":"upgrade"}
+     …… 客户端以状态码 75 退出，2 秒后 systemd 重启，新版本 portguard 0.2.0 ……
+C→S  hello        {"agent_version":"0.2.0", ...}
+S→C  welcome      {...}
+S→C  sync         {...}
+C→S  sync_result  {...}
+C→S  event        {"event":"upgrade_succeeded", "from":"0.1.0", "to":"0.2.0"}
+```
+
+示例（新版本启动失败，回滚）：
+
+```
+     …… 新版本第 3 次启动失败，回滚替换回旧二进制，旧版本 0.1.0 重启 ……
+C→S  hello        {"agent_version":"0.1.0", ...}
+S→C  welcome      {...}
+C→S  event        {"event":"upgrade_rolled_back", "from":"0.1.0", "to":"0.2.0", "stage":"start", "error":"..."}
+```
 
 ## 9. 安全约定
 

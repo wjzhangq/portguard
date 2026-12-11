@@ -89,13 +89,14 @@ pub fn spawn<B, S>(
     store: Shared<Store>,
     server: ServerConfig,
     ssh: SshState,
+    upgrade: Arc<super::upgrade::Upgrade>,
 ) -> Handle
 where
     B: Backend + Send + 'static,
     S: Sys + Send + 'static,
 {
     let (tx, rx) = mpsc::unbounded_channel();
-    let task = tokio::spawn(run(core, store, server, ssh, rx));
+    let task = tokio::spawn(run(core, store, server, ssh, upgrade, rx));
     Handle { tx, task }
 }
 
@@ -300,6 +301,8 @@ struct Sess<B: Backend, S: Sys> {
     ssh_due: Option<Instant>,
     /// (port, proto, pid) set of the last `procs_report`.
     procs_last: Option<Vec<(u16, String, u32)>>,
+    upgrade: Arc<super::upgrade::Upgrade>,
+    allow_http: bool,
 }
 
 /// MAC of the interface holding `ip`, lowercase with colons.
@@ -335,6 +338,7 @@ where
         let client_ip = local_ip(&self.ws);
         let (core, store) = (self.core.clone(), self.store.clone());
         let ssh = self.ssh.clone();
+        let (up_ok, up_why) = self.upgrade.capability();
         let hello = blocking(move || {
             let c = core.lock().unwrap();
             let s = store.lock().unwrap();
@@ -371,6 +375,8 @@ where
                     procs_report: true,
                     ssh_audit: ssh.is_ok(),
                     ssh_audit_unavailable: ssh.as_ref().err().cloned(),
+                    upgrade: up_ok,
+                    upgrade_unavailable: up_why,
                 },
                 protected_ports: c.state.config.protected_ports.to_vec(),
             }
@@ -544,8 +550,26 @@ where
             Ok(s.pending().cloned().collect())
         })
         .await?;
+        if let Some(ev) = self.upgrade.take_rolled_back() {
+            self.send(&Envelope::new("event", ev)).await?;
+        }
+        self.upgrade_events().await?;
         for op in ops {
             self.send_op(op).await?;
+        }
+        Ok(())
+    }
+
+    /// Send queued upgrade events; unsent ones go back for the next session.
+    async fn upgrade_events(&mut self) -> Result<()> {
+        let mut evs = self.upgrade.drain().into_iter();
+        while let Some(ev) = evs.next() {
+            if let Err(e) = self.send(&Envelope::new("event", ev.clone())).await {
+                let mut rest = vec![ev];
+                rest.extend(evs);
+                self.upgrade.requeue(rest);
+                return Err(e);
+            }
         }
         Ok(())
     }
@@ -640,8 +664,50 @@ where
         self.stats_report().await
     }
 
+    async fn handle_upgrade(&mut self, env: &Envelope, cmd: CmdData) -> Result<()> {
+        let args = match serde_json::from_value::<msg::UpgradeArgs>(cmd.args.clone()) {
+            Ok(a) => a,
+            Err(e) => {
+                let r = CmdResult {
+                    ok: false,
+                    revision: self.store.lock().unwrap().state.revision,
+                    messages: vec![],
+                    error: Some(ErrorObj::new(
+                        ErrorCode::InvalidArgument,
+                        format!("upgrade args: {e}"),
+                    )),
+                    result: None,
+                };
+                return self.send(&Envelope::reply("cmd_result", &env.id, r)).await;
+            }
+        };
+        let r = match self.upgrade.begin(args, self.allow_http) {
+            Ok(()) => CmdResult {
+                ok: true,
+                revision: self.store.lock().unwrap().state.revision,
+                messages: vec![],
+                error: None,
+                result: Some(serde_json::json!({"state": "accepted"})),
+            },
+            Err(e) => CmdResult {
+                ok: false,
+                revision: self.store.lock().unwrap().state.revision,
+                messages: vec![],
+                error: Some(e),
+                result: None,
+            },
+        };
+        self.send(&Envelope::reply("cmd_result", &env.id, r)).await
+    }
+
     /// `cmd`: run one command as a remote admin.
     async fn handle_cmd(&mut self, env: &Envelope) -> Result<()> {
+        // `upgrade` is remote-only and changes no policy: no revision, no sync needed.
+        if let Ok(c) = env.parse::<CmdData>() {
+            if c.cmd == "upgrade" {
+                return self.handle_upgrade(env, c).await;
+            }
+        }
         let (core, store) = (self.core.clone(), self.store.clone());
         let parsed = env
             .parse::<CmdData>()
@@ -878,6 +944,7 @@ where
         let mut ports = tokio::time::interval_at(Instant::now() + PORTS_EVERY, PORTS_EVERY);
         let mut procs = tokio::time::interval_at(Instant::now() + PROCS_EVERY, PROCS_EVERY);
         let ssh = self.ssh.clone().ok();
+        let up = self.upgrade.clone();
         let never = std::future::pending::<()>();
         tokio::pin!(never);
         let mut deadline = Instant::now() + READ_DEADLINE;
@@ -904,6 +971,7 @@ where
                     self.ssh_due.get_or_insert(Instant::now() + SSH_DELAY);
                 }
                 _ = sleep_until(ssh_due.unwrap_or(deadline)), if ssh_due.is_some() => self.ssh_send().await?,
+                _ = up.notify.notified() => self.upgrade_events().await?,
                 m = rx.recv() => match m {
                     Some(ToClient::Op(op)) => self.send_op(op).await?,
                     Some(ToClient::PortsChanged) => self.ports_report().await?,
@@ -933,6 +1001,9 @@ where
                 self.handle_sync(env).await?;
                 if self.store.lock().unwrap().state.synced && self.end.synced_at.is_none() {
                     self.end.synced_at = Some(Instant::now());
+                    if let Some(ev) = self.upgrade.confirm() {
+                        self.send(&Envelope::new("event", ev)).await?;
+                    }
                 }
                 Ok(())
             }
@@ -967,11 +1038,13 @@ async fn run<B, S>(
     store: Shared<Store>,
     server: ServerConfig,
     ssh: SshState,
+    upgrade: Arc<super::upgrade::Upgrade>,
     mut rx: mpsc::UnboundedReceiver<ToClient>,
 ) where
     B: Backend + Send + 'static,
     S: Sys + Send + 'static,
 {
+    let allow_http = server.url.to_ascii_lowercase().starts_with("ws://");
     let mut attempt: u32 = 0;
     loop {
         let mut end = End::default();
@@ -990,6 +1063,8 @@ async fn run<B, S>(
                     ssh_inflight: false,
                     ssh_due: None,
                     procs_last: None,
+                    upgrade: upgrade.clone(),
+                    allow_http,
                 };
                 let r = async {
                     s.hello().await?;

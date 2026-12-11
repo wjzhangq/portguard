@@ -24,6 +24,7 @@ use crate::procfs;
 use crate::proto::{Level, Request, Response, MAX_REQUEST};
 use crate::remote::link::{self, Remote, SharedLink};
 use crate::remote::store::DEFAULT_DIR;
+use crate::remote::upgrade::{self, EXIT_UPGRADE};
 use crate::samples::Samples;
 use crate::state::State;
 
@@ -48,7 +49,7 @@ fn init_logging(level: &str) {
         .init();
 }
 
-pub fn run(path: &Path) -> Result<()> {
+pub fn run(path: &Path) -> Result<i32> {
     // SAFETY: geteuid has no preconditions.
     if unsafe { libc::geteuid() } != 0 {
         bail!("root privileges required");
@@ -56,16 +57,23 @@ pub fn run(path: &Path) -> Result<()> {
     // Validate before touching the kernel; startup refuses an invalid config.
     let loaded = config::load(path)?;
     init_logging(&loaded.config.log_level);
+    let upgrade_state_dir =
+        std::env::var_os(STATE_DIR_ENV).map_or_else(|| PathBuf::from(DEFAULT_DIR), PathBuf::from);
+    let upgrade = Arc::new(upgrade::Upgrade::detect(&upgrade_state_dir));
+    match upgrade.on_start() {
+        upgrade::Start::Run => {}
+        upgrade::Start::Exit => return Ok(EXIT_UPGRADE),
+    }
     // Held until exit; a second daemon fails here before touching the kernel.
     let _pid = lock_pid_file(Path::new(PID_FILE))?;
     tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
         .build()?
-        .block_on(serve(path.to_path_buf()))
+        .block_on(serve(path.to_path_buf(), upgrade))
 }
 
-async fn serve(path: PathBuf) -> Result<()> {
+async fn serve(path: PathBuf, upgrade: Arc<upgrade::Upgrade>) -> Result<i32> {
     for a in procfs::global_ipv6() {
         tracing::warn!("global IPv6 address {a}: IPv6 traffic is not filtered by portguard");
     }
@@ -101,8 +109,10 @@ async fn serve(path: PathBuf) -> Result<()> {
     if let Some((l, _)) = nflog {
         start_nflog(l, samples, core.clone());
     }
-    let dir = std::env::var_os(STATE_DIR_ENV).map_or_else(|| PathBuf::from(DEFAULT_DIR), PathBuf::from);
-    let mut remote = Remote::new(core.clone(), dir);
+    upgrade.clone().start_timer();
+    let dir =
+        std::env::var_os(STATE_DIR_ENV).map_or_else(|| PathBuf::from(DEFAULT_DIR), PathBuf::from);
+    let mut remote = Remote::new(core.clone(), dir).with_upgrade(upgrade.clone());
     remote.sync_server().await;
 
     let result = async {
@@ -118,17 +128,23 @@ async fn serve(path: PathBuf) -> Result<()> {
                 .map_or(0, |p| p.ports.len()),
             socket.display()
         );
-        main_loop(core.clone(), listener, &mut remote).await
+        main_loop(core.clone(), listener, &mut remote, upgrade.clone()).await
     }
     .await;
 
-    remote.stop("daemon exiting").await;
     let _ = std::fs::remove_file(&socket);
-    // Normal exit removes the table (PRD 7.1). After a crash it stays in place.
-    let mut c = core.lock().unwrap();
-    match c.state.backend.destroy() {
-        Ok(()) => tracing::info!("removed nftables table, exiting"),
-        Err(e) => tracing::error!("remove nftables table: {e:#}"),
+    // Upgrade and rollback exits keep the table so the rules stay in force
+    // until the next version replaces them (PRD 7.1).
+    if matches!(result, Ok(EXIT_UPGRADE)) {
+        tracing::info!("exiting for upgrade, nftables table kept");
+    } else {
+        remote.stop("daemon exiting").await;
+        // Normal exit removes the table (PRD 7.1). After a crash it stays in place.
+        let mut c = core.lock().unwrap();
+        match c.state.backend.destroy() {
+            Ok(()) => tracing::info!("removed nftables table, exiting"),
+            Err(e) => tracing::error!("remove nftables table: {e:#}"),
+        }
     }
     result
 }
@@ -223,18 +239,30 @@ pub(crate) async fn with_core<T: Send + 'static>(
         .expect("core task panicked")
 }
 
-async fn main_loop(core: Shared, listener: UnixListener, remote: &mut Remote<NftBackend, RealSys>) -> Result<()> {
+async fn main_loop(
+    core: Shared,
+    listener: UnixListener,
+    remote: &mut Remote<NftBackend, RealSys>,
+    upgrade: Arc<upgrade::Upgrade>,
+) -> Result<i32> {
     let mut term = signal(SignalKind::terminate())?;
     let mut int = signal(SignalKind::interrupt())?;
     let mut hup = signal(SignalKind::hangup())?;
     let mut tick = tokio::time::interval(Duration::from_secs(2));
+    let mut upgrade_exit = upgrade.subscribe();
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let conns = Arc::new(Semaphore::new(MAX_CONNS));
     let per_uid: Arc<Mutex<HashMap<u32, usize>>> = Arc::default();
     loop {
         tokio::select! {
-            _ = term.recv() => { tracing::info!("SIGTERM received"); return Ok(()) }
-            _ = int.recv() => { tracing::info!("SIGINT received"); return Ok(()) }
+            _ = term.recv() => { tracing::info!("SIGTERM received"); return Ok(0) }
+            _ = int.recv() => { tracing::info!("SIGINT received"); return Ok(0) }
+            _ = upgrade_exit.changed() => {
+                if let Some(reason) = *upgrade_exit.borrow() {
+                    remote.stop(reason).await;
+                    return Ok(EXIT_UPGRADE);
+                }
+            }
             _ = hup.recv() => {
                 let l = remote.link.clone();
                 let r = with_core(&core, move |c| {

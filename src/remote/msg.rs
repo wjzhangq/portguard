@@ -106,6 +106,10 @@ pub struct Capabilities {
     pub ssh_audit: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ssh_audit_unavailable: Option<String>,
+    #[serde(default)]
+    pub upgrade: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upgrade_unavailable: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -299,6 +303,43 @@ pub struct CmdData {
     pub operator: Option<String>,
     #[serde(default)]
     pub args: Value,
+}
+
+/// `cmd upgrade` args (protocol.md 8.x). Remote-only: there is no pgctl
+/// `Request` variant because an upgrade is not a policy operation.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UpgradeArgs {
+    pub version: String,
+    pub url: String,
+    pub sha256: String,
+    pub size: u64,
+    #[serde(default)]
+    pub force: bool,
+}
+
+impl UpgradeArgs {
+    /// Check fields; `allow_http` when the session itself is `ws://`.
+    pub fn validate(&self, allow_http: bool, max_size: u64) -> Result<(), String> {
+        if self.version.trim().is_empty() {
+            return Err("version must not be empty".into());
+        }
+        let lower = self.url.to_ascii_lowercase();
+        if !(lower.starts_with("https://") || (allow_http && lower.starts_with("http://"))) {
+            return Err(if allow_http {
+                "url must use https:// or http://".into()
+            } else {
+                "url must use https://".into()
+            });
+        }
+        if self.sha256.len() != 64 || !self.sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err("sha256 must be 64 hex characters".into());
+        }
+        if self.size == 0 || self.size > max_size {
+            return Err(format!("size must be between 1 and {max_size}"));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]

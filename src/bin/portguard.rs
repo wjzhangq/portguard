@@ -65,7 +65,12 @@ fn main() -> Result<()> {
 }
 
 fn run(config: &Path) -> Result<()> {
-    portguard::daemon::run(config)
+    let code = portguard::daemon::run(config)?;
+    if code != 0 {
+        // Exit code 75 asks systemd to restart into the new (or restored) binary.
+        std::process::exit(code);
+    }
+    Ok(())
 }
 
 fn install_service(

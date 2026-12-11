@@ -131,6 +131,8 @@ pub struct Remote<B: Backend, S: Sys> {
     /// SSH audit collector, started with the first session and kept for
     /// the daemon's lifetime.
     ssh: Option<client::SshState>,
+    /// Upgrade state shared with every session.
+    upgrade: Arc<super::upgrade::Upgrade>,
 }
 
 impl<B, S> Remote<B, S>
@@ -156,7 +158,16 @@ where
             seen_ifaces: ifaces.clone(),
             ifaces,
             ssh: None,
+            upgrade: Arc::new(super::upgrade::Upgrade::disabled(
+                "not enabled by the daemon",
+            )),
         }
+    }
+
+    /// Use `up` for upgrade commands instead of the disabled default.
+    pub fn with_upgrade(mut self, up: Arc<super::upgrade::Upgrade>) -> Self {
+        self.upgrade = up;
+        self
     }
 
     /// Start, restart or stop the session to match `config.server`.
@@ -195,7 +206,13 @@ where
                 s
             }
         };
-        let h = client::spawn(self.core.clone(), store.clone(), server, ssh);
+        let h = client::spawn(
+            self.core.clone(),
+            store.clone(),
+            server,
+            ssh,
+            self.upgrade.clone(),
+        );
         *self.link.lock().unwrap() = Some(Link {
             store,
             tx: h.tx.clone(),
