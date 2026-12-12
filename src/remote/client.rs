@@ -625,15 +625,28 @@ where
     S: Sys + Send + 'static,
 {
     /// `sync`: replace the whole policy, then report ports and stats.
-    async fn handle_sync(&mut self, env: &Envelope) -> Result<()> {
+    /// Returns whether this sync applied successfully (`ok: true`).
+    async fn handle_sync(&mut self, env: &Envelope) -> Result<bool> {
         let res = match env.parse::<msg::Sync>() {
-            Err(e) => SyncResult {
-                ok: false,
-                revision: 0,
-                warnings: vec![],
-                messages: vec![],
-                error: Some(e),
-            },
+            Err(e) => {
+                let store = self.store.clone();
+                let revision = blocking(move || {
+                    let mut s = store.lock().unwrap();
+                    let old = s.state.revision;
+                    if let Err(err) = s.set_revision(old, false) {
+                        tracing::error!("saving remote state: {err:#}");
+                    }
+                    old
+                })
+                .await;
+                SyncResult {
+                    ok: false,
+                    revision,
+                    warnings: vec![],
+                    messages: vec![],
+                    error: Some(e),
+                }
+            }
             Ok(sync) => {
                 let (core, store) = (self.core.clone(), self.store.clone());
                 blocking(move || {
@@ -672,7 +685,8 @@ where
                 .await
             }
         };
-        if res.ok {
+        let ok = res.ok;
+        if ok {
             tracing::info!(
                 revision = res.revision,
                 warnings = res.warnings.len(),
@@ -684,7 +698,8 @@ where
         self.send_reply(&Envelope::reply("sync_result", &env.id, res))
             .await?;
         self.ports_report().await?;
-        self.stats_report().await
+        self.stats_report().await?;
+        Ok(ok)
     }
 
     async fn handle_upgrade(&mut self, env: &Envelope, cmd: CmdData) -> Result<()> {
@@ -1086,8 +1101,10 @@ where
     async fn dispatch(&mut self, env: &Envelope) -> Result<()> {
         match env.kind.as_str() {
             "sync" => {
-                self.handle_sync(env).await?;
-                if self.store.lock().unwrap().state.synced && self.end.synced_at.is_none() {
+                // Confirm an upgrade only after a successful sync_result, never
+                // on a parse/apply failure that left a stale synced flag.
+                let ok = self.handle_sync(env).await?;
+                if ok && self.end.synced_at.is_none() {
                     self.end.synced_at = Some(Instant::now());
                     if self.upgrade.confirm() {
                         if let Some(ev) = self.upgrade.succeeded_event() {
