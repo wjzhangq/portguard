@@ -110,7 +110,11 @@ gateway_macs:                   # 手工补充的网关 MAC，自动识别之外
 sample:
   max_sources_per_port: 1000    # 每个端口最多记录的来源数
   max_age: 7d                   # 来源超过该时间未出现即淘汰
-  rate: 100                     # 每端口每秒最多记录的新建连接数，0 表示不限
+  rate: 100                     # monitor 采样：每端口每秒最多记录的新建连接数，0 表示不限
+  access_rate: 5                # 访问事件：每条 NFLOG 规则每秒上限；0 关闭。仅配置了 server 时生效
+
+server:                         # 远程管理服务端（可选），不配置则不连接
+  url: wss://pg.example.com/ws
 
 ports:
   22:
@@ -227,7 +231,7 @@ pgctl stats [PORT]
 - 自动识别网关 MAC（见 4.6）
 - 按 IP/MAC 聚合统计（忽略网关 MAC）
 - 采样数据仅在内存中保留，允许丢失
-- 配置项 `sample.max_sources_per_port` 和 `sample.max_age` 控制内存占用
+- 配置项 `sample.max_sources_per_port` 和 `sample.max_age` 控制内存占用；满时按 LRU 淘汰
 
 CLI 命令：
 
@@ -240,6 +244,21 @@ pgctl samples [PORT]
 # 80    192.168.1.50  aa:bb:cc:dd:ee:ff  100  2024-12-09T10:00:00 2024-12-09T12:00:00
 # 80    192.168.1.51  ff:ee:dd:cc:bb:aa   50  2024-12-09T11:00:00 2024-12-09T12:00:00
 ```
+
+### 4.4.1 访问事件（远程管理）
+
+配置了 `server` 且 `sample.access_rate > 0` 时，守护进程为每个受管端口安装访问日志规则，把采样到的来源上报给管理服务端（见 [protocol.md](protocol.md) 7.6）：
+
+| 事件 | 前缀 | 含义 |
+|------|------|------|
+| `blacklist_drop` | `x` | `allow` / `monitor` 端口命中黑名单并丢弃 |
+| `whitelist_accept` | `w` | `deny` 端口命中白名单并放行 |
+| `whitelist_miss` | `m` | `deny` 端口未命中白名单并丢弃 |
+
+- `access_rate` 是**每条** nftables `log` 规则各自的 `limit`（包/秒），默认 5；`0` 关闭访问事件。这与 `sample.rate` 的 `0` = 不限速不同。
+- 同一端口可有多条访问日志规则（例如 deny 的 IP 命中、MAC 命中、未命中），合计上限约为 `access_rate × 规则数`。
+- 仅在远程会话已建立（`welcome` 之后）时写入内存；断线期间不缓存。按 `(port, kind, ip, mac)` 聚合，每端口最多 `max_sources_per_port` 条，满时 LRU 淘汰。
+- 随每次 `stats_report` 批量上报，无服务端应答；发送中途失败时未发出的事件回灌后重试。
 
 ### 4.5 采样控制
 
@@ -425,11 +444,12 @@ table ip portguard {
 
 ### 7.2 采样数据接入
 
-`monitor` 模式的采样通过 NFLOG（`log group 100`）送到守护进程：
+`monitor` 模式的采样与访问事件共用 NFLOG（自动选择空闲 group）送到守护进程：
 
-- 报文的副本送入用户态，原报文已由内核放行，采样不影响转发，守护进程未运行时日志直接丢弃。
-- 从 NFLOG 消息中读取源 IP、目的端口和链路层头中的源 MAC。
-- `pgctl sample rate` 对应规则中的 `limit rate`；`sample disable` 删除该端口的 `log` 规则。
+- 报文的副本送入用户态；判定规则上的访问日志是只记录、不改 verdict，原报文继续走后续规则。
+- 从 NFLOG 消息中读取源 IP、目的端口、链路层源 MAC，以及前缀中的种类字母（`a`/`b` monitor 采样，`x`/`w`/`m` 访问事件）。
+- `pgctl sample rate` 对应 monitor 规则中的 `limit rate`；`sample disable` 删除该端口的 monitor `log` 规则。
+- `sample.access_rate` 对应访问事件规则中的 `limit rate`；配置了 `server` 且速率大于 0 时才会安装。
 
 ### 7.3 系统状态来源
 
@@ -493,11 +513,12 @@ table ip portguard {
 ### 9.1 性能影响
 
 - 判定在内核中完成，已建立连接直接放行，只有新建连接经过端口分派和 set 查找，开销很小
-- `monitor` 采样受 `limit rate` 限制，高并发时采样数据不完整，统计计数不受影响
+- `monitor` 采样与访问事件均受各自规则上的 `limit rate` 限制，高并发时采样数据不完整，统计计数不受影响
+- NFLOG 套接字溢出（`ENOBUFS`）时部分采样丢失，计入访问事件的 `dropped`
 
 ### 9.2 内存限制
 
-- 采样数据仅在内存中保留，重启丢失
+- 采样数据与访问事件仅在内存中保留，重启丢失；访问事件在断线期间也不缓存
 - 大规模采样可能占用较多内存
 
 ### 9.3 网络限制

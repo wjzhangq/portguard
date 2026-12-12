@@ -144,10 +144,12 @@ impl Listener {
         Ok(Self { fd })
     }
 
-    /// Block until the next batch of messages and return the parsed events.
-    /// Buffer overruns (ENOBUFS) lose samples, which is acceptable.
-    pub fn recv(&self) -> Result<Vec<Event>> {
+    /// Block until the next batch of messages and return the parsed events
+    /// and the number of socket buffer overruns (ENOBUFS) since the last
+    /// successful read. Overruns lose packets; the count is a lower bound.
+    pub fn recv(&self) -> Result<(Vec<Event>, u64)> {
         let mut buf = vec![0u8; 1 << 16];
+        let mut overruns = 0u64;
         loop {
             let n = unsafe {
                 libc::recv(
@@ -160,16 +162,21 @@ impl Listener {
             if n < 0 {
                 let e = std::io::Error::last_os_error();
                 match e.raw_os_error() {
-                    Some(libc::EINTR) | Some(libc::ENOBUFS) => continue,
+                    Some(libc::EINTR) => continue,
+                    Some(libc::ENOBUFS) => {
+                        overruns = overruns.saturating_add(1);
+                        continue;
+                    }
                     _ => return Err(anyhow::Error::from(e).context("recv NFLOG")),
                 }
             }
             let ty = NFNL_SUBSYS_ULOG << 8 | NFULNL_MSG_PACKET;
-            return Ok(nl::decode_msgs(&buf[..n as usize])
+            let events = nl::decode_msgs(&buf[..n as usize])
                 .iter()
                 .filter(|r| r.ty == ty)
                 .filter_map(|r| parse_packet(&r.data))
-                .collect());
+                .collect();
+            return Ok((events, overruns));
         }
     }
 }

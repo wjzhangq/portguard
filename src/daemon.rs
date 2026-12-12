@@ -161,10 +161,13 @@ fn start_nflog(
         .name("nflog".into())
         .spawn(move || loop {
             match listener.recv() {
-                Ok(events) => {
+                Ok((events, overruns)) => {
                     let now = chrono::Utc::now();
                     let mut s = samples.lock().unwrap();
                     let mut a = access.lock().unwrap();
+                    if overruns > 0 {
+                        a.add_dropped(overruns);
+                    }
                     for e in events {
                         if e.kind.is_sample() {
                             s.record(&e, now);

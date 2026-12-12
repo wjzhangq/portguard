@@ -536,6 +536,10 @@ where
             self.stats_every = Duration::from_secs(w.stats_interval_secs.max(5));
         }
         tracing::info!(client_id = %w.client_id, acked_seq = w.acked_seq, ssh_acked_seq = w.ssh_acked_seq, snapshot = w.snapshot_required, "welcome");
+        {
+            let access = self.core.lock().unwrap().access.clone();
+            blocking(move || access.lock().unwrap().set_live(true)).await;
+        }
         self.ssh_sent = w.ssh_acked_seq;
         if let Ok(a) = self.ssh.clone() {
             let acked = w.ssh_acked_seq;
@@ -559,6 +563,10 @@ where
         if let Some(ev) = self.upgrade.rolled_back_event() {
             self.send(&Envelope::new("event", ev)).await?;
             self.upgrade.ack_rolled_back();
+        }
+        if let Some(ev) = self.upgrade.succeeded_event() {
+            self.send(&Envelope::new("event", ev)).await?;
+            self.upgrade.ack_succeeded();
         }
         self.upgrade_events().await?;
         for op in ops {
@@ -880,14 +888,11 @@ where
             return Ok(());
         }
         let after = self.ssh_sent;
+        let a2 = a.clone();
         let batch = blocking(move || {
-            let mut l = a.log.lock().unwrap();
+            let l = a.log.lock().unwrap();
             let events = l.batch(after);
-            let dropped = if events.is_empty() {
-                0
-            } else {
-                l.take_dropped()
-            };
+            let dropped = if events.is_empty() { 0 } else { l.dropped() };
             SshEvents { dropped, events }
         })
         .await;
@@ -897,7 +902,14 @@ where
         tracing::debug!(count = batch.events.len(), last, "sending ssh_events");
         self.ssh_sent = last;
         self.ssh_inflight = true;
-        self.send(&Envelope::new("ssh_events", batch)).await
+        let dropped = batch.dropped;
+        self.send(&Envelope::new("ssh_events", batch)).await?;
+        // Clear only after a successful send so a failed send still reports
+        // the same dropped count on the next attempt.
+        if dropped > 0 {
+            blocking(move || a2.log.lock().unwrap().consume_dropped(dropped)).await;
+        }
+        Ok(())
     }
 
     async fn handle_ssh_ack(&mut self, env: &Envelope) -> Result<()> {
@@ -933,27 +945,39 @@ where
     }
 
     /// Drain sampled access events (protocol.md 7.6) and send them in
-    /// chunks; `dropped` goes in the first chunk only. No ack: events
-    /// lost on a failed send are not resent.
+    /// chunks; `dropped` goes in the first chunk only. On a failed send,
+    /// unsent events (and the remaining `dropped`) are merged back.
     async fn access_events(&mut self) -> Result<()> {
         let access = self.core.lock().unwrap().access.clone();
+        let access2 = access.clone();
         let (mut dropped, events) = blocking(move || access.lock().unwrap().take()).await;
         if events.is_empty() && dropped == 0 {
             return Ok(());
         }
         tracing::debug!(count = events.len(), dropped, "sending access_events");
-        let mut events = events.into_iter().peekable();
-        loop {
-            let chunk: Vec<_> = events.by_ref().take(msg::MAX_ACCESS_EVENTS).collect();
+        let mut rest = events;
+        while !rest.is_empty() || dropped > 0 {
+            let at = rest.len().min(msg::MAX_ACCESS_EVENTS);
+            let chunk: Vec<_> = rest.drain(..at).collect();
             let batch = msg::AccessEvents {
                 dropped: std::mem::take(&mut dropped),
                 events: chunk,
             };
-            self.send(&Envelope::new("access_events", batch)).await?;
-            if events.peek().is_none() {
+            if let Err(e) = self
+                .send(&Envelope::new("access_events", batch.clone()))
+                .await
+            {
+                let put_back = batch.dropped;
+                let mut unsent = batch.events;
+                unsent.append(&mut rest);
+                blocking(move || access2.lock().unwrap().merge(put_back, unsent)).await;
+                return Err(e);
+            }
+            if rest.is_empty() {
                 return Ok(());
             }
         }
+        Ok(())
     }
 
     /// Unknown types: v1 servers send no other requests, so only log.
@@ -1036,7 +1060,10 @@ where
                 if self.store.lock().unwrap().state.synced && self.end.synced_at.is_none() {
                     self.end.synced_at = Some(Instant::now());
                     if self.upgrade.confirm() {
-                        self.upgrade_events().await?;
+                        if let Some(ev) = self.upgrade.succeeded_event() {
+                            self.send(&Envelope::new("event", ev)).await?;
+                            self.upgrade.ack_succeeded();
+                        }
                     }
                 }
                 Ok(())
@@ -1104,6 +1131,10 @@ async fn run<B, S>(
                     }
                 }
                 .await;
+                {
+                    let access = s.core.lock().unwrap().access.clone();
+                    access.lock().unwrap().set_live(false);
+                }
                 if let Err(e) = r {
                     tracing::warn!("remote session ended: {e:#}");
                 } else if !s.end.stop {

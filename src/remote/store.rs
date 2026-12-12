@@ -223,6 +223,7 @@ mod tests {
                 max_sources_per_port: 100,
                 max_age: "7d".into(),
                 rate: 5,
+                access_rate: 5,
             },
             ports: vec![],
         }

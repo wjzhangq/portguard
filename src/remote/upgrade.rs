@@ -49,6 +49,8 @@ const PROGRESS_EVERY: Duration = Duration::from_secs(1);
 #[serde(rename_all = "snake_case")]
 pub enum Phase {
     Pending,
+    /// Confirmed; kept until `upgrade_succeeded` is sent.
+    Succeeded,
     RolledBack,
 }
 
@@ -331,6 +333,21 @@ impl Upgrade {
                 }
                 Start::Run
             }
+            Phase::Succeeded if m.to == VERSION => {
+                tracing::info!(
+                    "upgrade to {VERSION} confirmed earlier; will report upgrade_succeeded"
+                );
+                if let Some(p) = &self.paths {
+                    let _ = fs::remove_file(&p.old);
+                }
+                self.inner.lock().unwrap().marker = Some(m);
+                Start::Run
+            }
+            Phase::Succeeded => {
+                tracing::warn!("upgrade: stale success marker, deleting");
+                self.remove_marker();
+                Start::Run
+            }
             Phase::RolledBack if m.from == VERSION => {
                 tracing::info!(
                     "upgrade to {} rolled back ({})",
@@ -369,9 +386,30 @@ impl Upgrade {
         }
     }
 
+    /// The pending `upgrade_succeeded` event. The marker stays until
+    /// [`Upgrade::ack_succeeded`] so a crash or failed send is retried.
+    pub fn succeeded_event(&self) -> Option<Event> {
+        let g = self.inner.lock().unwrap();
+        let m = g.marker.as_ref()?;
+        (m.phase == Phase::Succeeded).then(|| success_event(&m.upgrade_id, &m.from, &m.to))
+    }
+
+    /// The success event was sent: delete the marker.
+    pub fn ack_succeeded(&self) {
+        let mut g = self.inner.lock().unwrap();
+        if g.marker
+            .as_ref()
+            .is_some_and(|m| m.phase == Phase::Succeeded)
+        {
+            g.marker = None;
+            self.remove_marker();
+        }
+    }
+
     /// Called by the session after its first successful `sync_result`.
-    /// Clears the marker and queues `upgrade_succeeded`; returns whether
-    /// an upgrade was confirmed.
+    /// Marks the upgrade succeeded (durable) and removes `<exe>.old`.
+    /// The caller must send [`Upgrade::succeeded_event`] and then
+    /// [`Upgrade::ack_succeeded`].
     pub fn confirm(&self) -> bool {
         let mut g = self.inner.lock().unwrap();
         let Some(m) = g.marker.as_ref() else {
@@ -380,15 +418,16 @@ impl Upgrade {
         if m.phase != Phase::Pending || m.to != VERSION {
             return false;
         }
-        let ev = success_event(&m.upgrade_id, &m.from, &m.to);
+        let mut done = m.clone();
+        done.phase = Phase::Succeeded;
         tracing::info!("upgrade to {VERSION} confirmed");
-        self.remove_marker();
+        if let Err(e) = self.save(&done) {
+            tracing::error!("upgrade: write success marker: {e:#}");
+        }
         if let Some(p) = &self.paths {
             let _ = fs::remove_file(&p.old);
         }
-        g.marker = None;
-        drop(g);
-        self.push(ev);
+        g.marker = Some(done);
         true
     }
 
@@ -947,7 +986,7 @@ mod tests {
     }
 
     #[test]
-    fn confirm_queues_success_with_id() {
+    fn confirm_keeps_success_marker_until_ack() {
         let d = tempdir();
         let exe = d.path().join("portguard");
         touch(&exe, "");
@@ -970,11 +1009,18 @@ mod tests {
         u.on_start();
         assert!(u.confirm());
         assert!(!u.confirm(), "confirmed once");
-        let evs = u.drain();
-        assert_eq!(evs.len(), 1);
-        assert_eq!(evs[0].event, "upgrade_succeeded");
-        assert_eq!(evs[0].extra["upgrade_id"], "upg_c");
+        assert!(u.drain().is_empty(), "success uses the marker, not outbox");
+        let ev = u.succeeded_event().expect("success event");
+        assert_eq!(ev.event, "upgrade_succeeded");
+        assert_eq!(ev.extra["upgrade_id"], "upg_c");
         assert!(!old.exists());
+        assert!(d.path().join("upgrade.json").exists(), "marker until ack");
+        // Crash before ack: on_start keeps the success marker for retry.
+        let u2 = Upgrade::with_exe(d.path(), &exe);
+        assert_eq!(u2.on_start(), Start::Run);
+        assert_eq!(u2.succeeded_event().unwrap().extra["upgrade_id"], "upg_c");
+        u2.ack_succeeded();
+        assert!(u2.succeeded_event().is_none());
         assert!(!d.path().join("upgrade.json").exists());
     }
 

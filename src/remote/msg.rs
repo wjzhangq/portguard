@@ -218,13 +218,14 @@ pub struct AccessEvent {
     pub mac: Option<Mac>,
     /// Number of sampled packets, not an estimated total.
     pub samples: u64,
-    /// Kernel log rate limit in packets/s per rule.
+    /// Kernel `limit` rate of the rule that produced this key (packets/s
+    /// per rule, not a process-wide global rate).
     pub sample_rate: u32,
     pub first_seen: DateTime<Utc>,
     pub last_seen: DateTime<Utc>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AccessEvents {
     pub dropped: u64,
     pub events: Vec<AccessEvent>,
@@ -278,12 +279,20 @@ pub struct PolicyPort {
     pub sampling: Option<PolicySampling>,
 }
 
+fn default_access_rate() -> u32 {
+    5
+}
+
 /// Global sampling settings; `max_age` is a humantime string like `7d`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PolicySample {
     pub max_sources_per_port: usize,
     pub max_age: String,
     pub rate: u32,
+    /// Packets/s per access-log nftables rule. `0` disables access events.
+    /// Omitted in older sync messages → default 5.
+    #[serde(default = "default_access_rate")]
+    pub access_rate: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

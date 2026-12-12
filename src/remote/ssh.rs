@@ -367,15 +367,20 @@ impl SshLog {
             .collect()
     }
 
-    /// Events dropped since the last batch; resets the counter.
-    pub fn take_dropped(&mut self) -> u64 {
-        let n = std::mem::take(&mut self.state.dropped);
-        if n > 0 {
-            if let Err(e) = self.save_state() {
-                tracing::warn!("saving ssh audit state: {e:#}");
-            }
+    /// Events dropped since they were last consumed.
+    pub fn dropped(&self) -> u64 {
+        self.state.dropped
+    }
+
+    /// Subtract `n` from the dropped counter after a successful send.
+    pub fn consume_dropped(&mut self, n: u64) {
+        if n == 0 {
+            return;
         }
-        n
+        self.state.dropped = self.state.dropped.saturating_sub(n);
+        if let Err(e) = self.save_state() {
+            tracing::warn!("saving ssh audit state: {e:#}");
+        }
     }
 }
 
@@ -866,8 +871,9 @@ mod tests {
         l.push(ev(), Utc::now(), 1, None).unwrap();
         assert_eq!(l.events.len(), MAX_EVENTS);
         assert_eq!(l.events.front().unwrap().seq, 2);
-        assert_eq!(l.take_dropped(), 1);
-        assert_eq!(l.take_dropped(), 0);
+        assert_eq!(l.dropped(), 1);
+        l.consume_dropped(1);
+        assert_eq!(l.dropped(), 0);
         assert_eq!(l.batch(0).len(), MAX_BATCH);
         l.ack(MAX_EVENTS as u64).unwrap();
         assert_eq!(l.file_lines, 1, "acking most events rewrites the file");
