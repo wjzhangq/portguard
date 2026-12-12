@@ -245,7 +245,15 @@ pgctl samples [PORT]
 # 80    192.168.1.51  ff:ee:dd:cc:bb:aa   50  2024-12-09T11:00:00 2024-12-09T12:00:00
 ```
 
-### 4.4.1 访问事件（远程管理）
+### 4.4.1 远程策略下发
+
+配置了 `server` 时，服务端通过 `sync`（整表）或修改类 `cmd`（单条）调整端口策略。客户端：
+
+- 会话循环优先读取服务端消息，避免被定时 `stats_report` / `ports_report` 抢占。
+- 收到修改类 `cmd` 后立即校验并提交内核与配置，再 flush 发送 `cmd_result`（含 `messages`；成功时 `result` 为变更后的端口快照）。
+- 随后补发 `ports_report` 与 `stats_report`，让服务端刷新全局视图。协议细节见 [protocol.md](protocol.md) 第 8 节。
+
+### 4.4.2 访问事件（远程管理）
 
 配置了 `server` 且 `sample.access_rate > 0` 时，守护进程为每个受管端口安装访问日志规则，把采样到的来源上报给管理服务端（见 [protocol.md](protocol.md) 7.6）：
 

@@ -210,16 +210,7 @@ fn audit_rules(c: &Config, port: u16) -> String {
 }
 
 fn port_of(req: &Request) -> Option<u16> {
-    match req {
-        Request::SetMode { port, .. }
-        | Request::SetMacOnly { port, .. }
-        | Request::ListAdd { port, .. }
-        | Request::ListRm { port, .. }
-        | Request::SampleEnable { port }
-        | Request::SampleDisable { port }
-        | Request::SampleRate { port, .. } => Some(*port),
-        _ => None,
-    }
+    req.policy_port()
 }
 
 impl<B: Backend, S: Sys> Core<B, S> {

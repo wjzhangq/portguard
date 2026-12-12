@@ -19,7 +19,7 @@
 | 帧类型   | 只用文本帧，每帧一条 UTF-8 JSON 消息。收到二进制帧时以 `1003` 关闭 |
 | 单帧上限 | 1 MiB。超限时接收方以 `1009` 关闭                            |
 | 心跳     | 客户端每 20 秒发送 WebSocket Ping；60 秒内未收到任何帧（含 Pong）即视为断线并重连。服务端同样可以发送 Ping，客户端自动回复 Pong |
-| 处理顺序 | 客户端按收到的顺序逐条处理服务端消息，一条处理完再处理下一条。`upgrade` 在回复 `cmd_result` 后即算处理完，下载和替换在会话循环之外进行，见 8.6 节 |
+| 处理顺序 | 客户端按收到的顺序逐条处理服务端消息，一条处理完再处理下一条。会话循环**优先读取服务端帧**（`sync` / `cmd`），再处理定时上报与本地事件，避免策略下发被 `stats_report` 等拖慢。`upgrade` 在回复 `cmd_result` 后即算处理完，下载和替换在会话循环之外进行，见 8.6 节 |
 
 ### 1.1 客户端配置
 
@@ -799,8 +799,22 @@ pgctl 的修改类命令和 `pgctl reload` 执行成功后，立即在本地生�
   "data": {
     "ok": true,
     "revision": 43,
-    "messages": ["port 8080 whitelist: added 10.0.2.0/24 (vpn)"],
-    "result": null
+    "messages": ["added to whitelist of port 8080 as #2: 10.0.2.0/24 (vpn)"],
+    "result": {
+      "type": "port",
+      "port": 8080,
+      "mode": "deny",
+      "configured": true,
+      "protected": false,
+      "mac_only": false,
+      "open": true,
+      "sampling": null,
+      "whitelist": [
+        {"index": 1, "ip": "10.0.0.0/8", "mac": null, "comment": null, "expires_at": null},
+        {"index": 2, "ip": "10.0.2.0/24", "mac": null, "comment": "vpn", "expires_at": null}
+      ],
+      "blacklist": []
+    }
   }
 }
 ```
@@ -810,6 +824,7 @@ pgctl 的修改类命令和 `pgctl reload` 执行成功后，立即在本地生�
 - `operator` 是服务端操作人，写入客户端审计日志，调用方记为 `remote:<operator>`。
 - `cmd_result.data` 对应 pgctl 的 `Response`：`ok`、`error`、`messages`，查询结果放在 `result` 中，结构同 `proto.rs` 的 `Data`。
 - `revision` 是执行后客户端的当前修订号。
+- **尽快执行与回传：** 收到修改类 `cmd` 后，客户端先校验并提交到内核与配置文件，再立即发送并 flush `cmd_result`（不缓冲等待后续上报）。成功且针对单一端口时，`result` 带上变更后的端口快照（`type: "port"`，同 `config_get`），便于服务端在 UI 中立刻展示生效结果。随后再发送 `ports_report` 和 `stats_report` 刷新全局视图；这两份上报失败不影响已返回的 `cmd_result`。
 - 客户端 30 秒内未返回 `cmd_result` 时，服务端可认为该指令结果未知，下发 `sync` 对齐状态。`upgrade` 的这 30 秒只覆盖接受或拒绝；下载和替换的结果走 `event`，不占用这 30 秒。
 
 ### 8.2 查询类指令
@@ -1158,8 +1173,10 @@ S→C  cmd          {cmd:"set_mode", revision:43,
                    args:{port:8080, mode:"deny", force:false, keep_established:false}}
 C→S  cmd_result   {ok:false, revision:42, error:{code:"need_force", message:"..."}}
 S→C  cmd          {cmd:"set_mode", revision:43, args:{..., force:true}}
-C→S  cmd_result   {ok:true, revision:43, messages:[...]}
+C→S  cmd_result   {ok:true, revision:43, messages:[...],
+                   result:{type:"port", port:8080, mode:"deny", whitelist:[], ...}}
 C→S  ports_report {revision:43, ports:[...]}
+C→S  stats_report {stats:[...]}
 S→C  cmd          {cmd:"samples", args:{port:9000, limit:500}}
 C→S  cmd_result   {ok:true, result:{type:"samples", total:1287, samples:[...]}}
      …… 网络中断；本地执行 pgctl，记为操作 126、127 ……

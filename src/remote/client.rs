@@ -336,6 +336,14 @@ where
         Ok(())
     }
 
+    /// Send a reply the server is waiting on and flush so it leaves the
+    /// socket buffer immediately (cmd_result / sync_result).
+    async fn send_reply(&mut self, env: &Envelope) -> Result<()> {
+        self.send(env).await?;
+        self.ws.flush().await?;
+        Ok(())
+    }
+
     async fn hello(&mut self) -> Result<()> {
         let client_ip = local_ip(&self.ws);
         let (core, store) = (self.core.clone(), self.store.clone());
@@ -673,7 +681,7 @@ where
         } else if let Some(e) = &res.error {
             tracing::warn!("sync failed: {}", e.message);
         }
-        self.send(&Envelope::reply("sync_result", &env.id, res))
+        self.send_reply(&Envelope::reply("sync_result", &env.id, res))
             .await?;
         self.ports_report().await?;
         self.stats_report().await
@@ -693,7 +701,9 @@ where
                     )),
                     result: None,
                 };
-                return self.send(&Envelope::reply("cmd_result", &env.id, r)).await;
+                return self
+                    .send_reply(&Envelope::reply("cmd_result", &env.id, r))
+                    .await;
             }
         };
         let r = match self.upgrade.begin(args, self.allow_http, &self.server_host) {
@@ -712,10 +722,13 @@ where
                 result: None,
             },
         };
-        self.send(&Envelope::reply("cmd_result", &env.id, r)).await
+        self.send_reply(&Envelope::reply("cmd_result", &env.id, r))
+            .await
     }
 
-    /// `cmd`: run one command as a remote admin.
+    /// `cmd`: run one command as a remote admin. Policy changes apply to the
+    /// kernel before `cmd_result` is sent; the reply is flushed immediately,
+    /// then `ports_report` / `stats_report` refresh the server view.
     async fn handle_cmd(&mut self, env: &Envelope) -> Result<()> {
         // `upgrade` is remote-only and changes no policy: no revision, no sync needed.
         if let Ok(c) = env.parse::<CmdData>() {
@@ -769,10 +782,21 @@ where
                 level: Level::Admin,
                 remote: true,
             };
+            let port = req.policy_port();
             let mut resp = c.handle(&who, req);
             let mut total = None;
             if let (Some(a), Some(Data::Samples { samples })) = (paging, resp.data.as_mut()) {
                 total = Some(page_samples(samples, a));
+            }
+            // After a successful policy change, attach the port snapshot so
+            // the server sees the applied state in cmd_result itself.
+            if resp.ok && modifying && resp.data.is_none() {
+                if let Some(p) = port {
+                    match c.port_info(p) {
+                        Ok(info) => resp.data = Some(Data::Port(info)),
+                        Err(e) => tracing::warn!("port_info({p}) after cmd: {e:#}"),
+                    }
+                }
             }
             let mut rev = cur;
             if resp.ok && needs_rev {
@@ -789,10 +813,13 @@ where
             (r, ok && modifying)
         })
         .await;
-        self.send(&Envelope::reply("cmd_result", &env.id, res))
+        // Reply first and flush: the server treats this as the authoritative
+        // outcome; follow-up reports are best-effort state refresh.
+        self.send_reply(&Envelope::reply("cmd_result", &env.id, res))
             .await?;
         if changed {
             self.ports_report().await?;
+            let _ = self.stats_report().await;
         }
         Ok(())
     }
@@ -1005,7 +1032,10 @@ where
         let mut deadline = Instant::now() + READ_DEADLINE;
         loop {
             let ssh_due = self.ssh_due;
+            // Prefer server frames (sync / cmd) over periodic reports so a
+            // policy change is applied and answered as soon as it arrives.
             tokio::select! {
+                biased;
                 r = self.read() => {
                     deadline = Instant::now() + READ_DEADLINE;
                     match r? {
@@ -1018,18 +1048,6 @@ where
                     let _ = self.ws.send(close_frame(4009, "heartbeat timeout")).await;
                     return Err(anyhow!("no data from server for {}s", READ_DEADLINE.as_secs()));
                 }
-                _ = ping.tick() => self.ws.send(Message::Ping(Vec::new().into())).await?,
-                _ = stats.tick() => {
-                    self.stats_report().await?;
-                    self.access_events().await?;
-                }
-                _ = ports.tick() => self.ports_report().await?,
-                _ = procs.tick() => self.procs_report(true).await?,
-                _ = async { match &ssh { Some(a) => a.notify.notified().await, None => (&mut never).await } } => {
-                    self.ssh_due.get_or_insert(Instant::now() + SSH_DELAY);
-                }
-                _ = sleep_until(ssh_due.unwrap_or(deadline)), if ssh_due.is_some() => self.ssh_send().await?,
-                _ = up.notify.notified() => self.upgrade_events().await?,
                 m = rx.recv() => match m {
                     Some(ToClient::Op(op)) => self.send_op(op).await?,
                     Some(ToClient::PortsChanged) => self.ports_report().await?,
@@ -1049,6 +1067,18 @@ where
                         return Ok(());
                     }
                 },
+                _ = ping.tick() => self.ws.send(Message::Ping(Vec::new().into())).await?,
+                _ = stats.tick() => {
+                    self.stats_report().await?;
+                    self.access_events().await?;
+                }
+                _ = ports.tick() => self.ports_report().await?,
+                _ = procs.tick() => self.procs_report(true).await?,
+                _ = async { match &ssh { Some(a) => a.notify.notified().await, None => (&mut never).await } } => {
+                    self.ssh_due.get_or_insert(Instant::now() + SSH_DELAY);
+                }
+                _ = sleep_until(ssh_due.unwrap_or(deadline)), if ssh_due.is_some() => self.ssh_send().await?,
+                _ = up.notify.notified() => self.upgrade_events().await?,
             }
         }
     }
