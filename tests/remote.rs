@@ -245,7 +245,11 @@ async fn session_end_to_end() {
     let r = cmd(&mut ws, "set_mode", Some(6), args).await;
     assert_eq!(r["ok"], true, "{r}");
     assert_eq!(r["revision"], 6);
+    assert_eq!(r["result"]["type"], "port", "{r}");
+    assert_eq!(r["result"]["port"], 80);
+    assert_eq!(r["result"]["mode"], "deny");
     next(&mut ws, "ports_report").await;
+    next(&mut ws, "stats_report").await;
     assert_eq!(
         core.lock().unwrap().state.config.ports[&80].mode,
         Some(Mode::Deny)

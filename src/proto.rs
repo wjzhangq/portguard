@@ -117,6 +117,27 @@ impl Request {
                 | Request::Procs { .. }
         )
     }
+
+    /// Port a modifying command changes, if it targets a single port.
+    /// Used to attach a post-change snapshot in remote `cmd_result`.
+    pub fn policy_port(&self) -> Option<u16> {
+        match self {
+            Request::SetMode { port, .. }
+            | Request::SetMacOnly { port, .. }
+            | Request::ListAdd { port, .. }
+            | Request::ListRm { port, .. }
+            | Request::SampleEnable { port }
+            | Request::SampleDisable { port }
+            | Request::SampleRate { port, .. }
+            | Request::ConfigGet { port }
+            | Request::ListLs { port, .. } => Some(*port),
+            Request::SampleClear { port }
+            | Request::Stats { port }
+            | Request::Samples { port }
+            | Request::Procs { port } => *port,
+            Request::List | Request::Whoami | Request::Reload => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]

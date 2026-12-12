@@ -44,9 +44,11 @@ fn truncate(s: &str, max: usize) -> String {
 }
 
 fn method_of(m: &str) -> String {
-    match m {
+    // sshd often logs `keyboard-interactive/pam`; keep the method before '/'.
+    let base = m.split('/').next().unwrap_or(m);
+    match base {
         "password" | "publickey" | "keyboard-interactive" | "gssapi-with-mic" | "none" => {
-            m.to_string()
+            base.to_string()
         }
         _ => "unknown".to_string(),
     }
@@ -345,11 +347,14 @@ impl SshLog {
     }
 
     /// Server confirmed everything up to `acked_seq`.
+    /// Bumps `last_seq` when the server's high-water mark is ahead of ours
+    /// (reinstall / wiped local state) so new events continue above it.
     pub fn ack(&mut self, acked_seq: u64) -> Result<()> {
         if acked_seq <= self.state.acked_seq {
             return Ok(());
         }
         self.state.acked_seq = acked_seq;
+        self.state.last_seq = self.state.last_seq.max(acked_seq);
         while self.events.front().is_some_and(|e| e.seq <= acked_seq) {
             self.events.pop_front();
         }
@@ -367,15 +372,20 @@ impl SshLog {
             .collect()
     }
 
-    /// Events dropped since the last batch; resets the counter.
-    pub fn take_dropped(&mut self) -> u64 {
-        let n = std::mem::take(&mut self.state.dropped);
-        if n > 0 {
-            if let Err(e) = self.save_state() {
-                tracing::warn!("saving ssh audit state: {e:#}");
-            }
+    /// Events dropped since they were last consumed.
+    pub fn dropped(&self) -> u64 {
+        self.state.dropped
+    }
+
+    /// Subtract `n` from the dropped counter after a successful send.
+    pub fn consume_dropped(&mut self, n: u64) {
+        if n == 0 {
+            return;
         }
-        n
+        self.state.dropped = self.state.dropped.saturating_sub(n);
+        if let Err(e) = self.save_state() {
+            tracing::warn!("saving ssh audit state: {e:#}");
+        }
     }
 }
 
@@ -697,8 +707,11 @@ mod tests {
         let k = p("Failed keyboard-interactive/pam for root from 1.2.3.4 port 1 ssh2");
         assert_eq!(
             (k.method.as_str(), k.reason.as_deref()),
-            ("unknown", Some("other"))
+            ("keyboard-interactive", Some("other"))
         );
+        let ka = p("Accepted keyboard-interactive/pam for root from 1.2.3.4 port 1 ssh2");
+        assert_eq!(ka.method, "keyboard-interactive");
+        assert!(ka.success);
         let i = p("Invalid user oracle from 140.143.87.249 port 52122");
         assert!(i.invalid_user_line);
         assert_eq!((i.user.as_str(), i.method.as_str()), ("oracle", "none"));
@@ -843,6 +856,18 @@ mod tests {
     }
 
     #[test]
+    fn ack_ahead_of_local_advances_last_seq() {
+        // Server kept a high watermark after a local wipe/reinstall.
+        let dir = tempfile::tempdir().unwrap();
+        let mut l = SshLog::open(dir.path()).unwrap();
+        assert_eq!(l.last_seq(), 0);
+        l.ack(2040).unwrap();
+        assert_eq!(l.last_seq(), 2040);
+        assert_eq!(l.push(ev(), Utc::now(), 1, None).unwrap().seq, 2041);
+        assert_eq!(l.batch(2040).len(), 1);
+    }
+
+    #[test]
     fn log_cap_drops_oldest_and_compacts() {
         let dir = tempfile::tempdir().unwrap();
         let mut l = SshLog::open(dir.path()).unwrap();
@@ -866,8 +891,9 @@ mod tests {
         l.push(ev(), Utc::now(), 1, None).unwrap();
         assert_eq!(l.events.len(), MAX_EVENTS);
         assert_eq!(l.events.front().unwrap().seq, 2);
-        assert_eq!(l.take_dropped(), 1);
-        assert_eq!(l.take_dropped(), 0);
+        assert_eq!(l.dropped(), 1);
+        l.consume_dropped(1);
+        assert_eq!(l.dropped(), 0);
         assert_eq!(l.batch(0).len(), MAX_BATCH);
         l.ack(MAX_EVENTS as u64).unwrap();
         assert_eq!(l.file_lines, 1, "acking most events rewrites the file");

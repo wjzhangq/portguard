@@ -336,6 +336,14 @@ where
         Ok(())
     }
 
+    /// Send a reply the server is waiting on and flush so it leaves the
+    /// socket buffer immediately (cmd_result / sync_result).
+    async fn send_reply(&mut self, env: &Envelope) -> Result<()> {
+        self.send(env).await?;
+        self.ws.flush().await?;
+        Ok(())
+    }
+
     async fn hello(&mut self) -> Result<()> {
         let client_ip = local_ip(&self.ws);
         let (core, store) = (self.core.clone(), self.store.clone());
@@ -536,6 +544,10 @@ where
             self.stats_every = Duration::from_secs(w.stats_interval_secs.max(5));
         }
         tracing::info!(client_id = %w.client_id, acked_seq = w.acked_seq, ssh_acked_seq = w.ssh_acked_seq, snapshot = w.snapshot_required, "welcome");
+        {
+            let access = self.core.lock().unwrap().access.clone();
+            blocking(move || access.lock().unwrap().set_live(true)).await;
+        }
         self.ssh_sent = w.ssh_acked_seq;
         if let Ok(a) = self.ssh.clone() {
             let acked = w.ssh_acked_seq;
@@ -559,6 +571,10 @@ where
         if let Some(ev) = self.upgrade.rolled_back_event() {
             self.send(&Envelope::new("event", ev)).await?;
             self.upgrade.ack_rolled_back();
+        }
+        if let Some(ev) = self.upgrade.succeeded_event() {
+            self.send(&Envelope::new("event", ev)).await?;
+            self.upgrade.ack_succeeded();
         }
         self.upgrade_events().await?;
         for op in ops {
@@ -609,15 +625,28 @@ where
     S: Sys + Send + 'static,
 {
     /// `sync`: replace the whole policy, then report ports and stats.
-    async fn handle_sync(&mut self, env: &Envelope) -> Result<()> {
+    /// Returns whether this sync applied successfully (`ok: true`).
+    async fn handle_sync(&mut self, env: &Envelope) -> Result<bool> {
         let res = match env.parse::<msg::Sync>() {
-            Err(e) => SyncResult {
-                ok: false,
-                revision: 0,
-                warnings: vec![],
-                messages: vec![],
-                error: Some(e),
-            },
+            Err(e) => {
+                let store = self.store.clone();
+                let revision = blocking(move || {
+                    let mut s = store.lock().unwrap();
+                    let old = s.state.revision;
+                    if let Err(err) = s.set_revision(old, false) {
+                        tracing::error!("saving remote state: {err:#}");
+                    }
+                    old
+                })
+                .await;
+                SyncResult {
+                    ok: false,
+                    revision,
+                    warnings: vec![],
+                    messages: vec![],
+                    error: Some(e),
+                }
+            }
             Ok(sync) => {
                 let (core, store) = (self.core.clone(), self.store.clone());
                 blocking(move || {
@@ -656,7 +685,8 @@ where
                 .await
             }
         };
-        if res.ok {
+        let ok = res.ok;
+        if ok {
             tracing::info!(
                 revision = res.revision,
                 warnings = res.warnings.len(),
@@ -665,10 +695,11 @@ where
         } else if let Some(e) = &res.error {
             tracing::warn!("sync failed: {}", e.message);
         }
-        self.send(&Envelope::reply("sync_result", &env.id, res))
+        self.send_reply(&Envelope::reply("sync_result", &env.id, res))
             .await?;
         self.ports_report().await?;
-        self.stats_report().await
+        self.stats_report().await?;
+        Ok(ok)
     }
 
     async fn handle_upgrade(&mut self, env: &Envelope, cmd: CmdData) -> Result<()> {
@@ -685,7 +716,9 @@ where
                     )),
                     result: None,
                 };
-                return self.send(&Envelope::reply("cmd_result", &env.id, r)).await;
+                return self
+                    .send_reply(&Envelope::reply("cmd_result", &env.id, r))
+                    .await;
             }
         };
         let r = match self.upgrade.begin(args, self.allow_http, &self.server_host) {
@@ -704,10 +737,13 @@ where
                 result: None,
             },
         };
-        self.send(&Envelope::reply("cmd_result", &env.id, r)).await
+        self.send_reply(&Envelope::reply("cmd_result", &env.id, r))
+            .await
     }
 
-    /// `cmd`: run one command as a remote admin.
+    /// `cmd`: run one command as a remote admin. Policy changes apply to the
+    /// kernel before `cmd_result` is sent; the reply is flushed immediately,
+    /// then `ports_report` / `stats_report` refresh the server view.
     async fn handle_cmd(&mut self, env: &Envelope) -> Result<()> {
         // `upgrade` is remote-only and changes no policy: no revision, no sync needed.
         if let Ok(c) = env.parse::<CmdData>() {
@@ -761,10 +797,21 @@ where
                 level: Level::Admin,
                 remote: true,
             };
+            let port = req.policy_port();
             let mut resp = c.handle(&who, req);
             let mut total = None;
             if let (Some(a), Some(Data::Samples { samples })) = (paging, resp.data.as_mut()) {
                 total = Some(page_samples(samples, a));
+            }
+            // After a successful policy change, attach the port snapshot so
+            // the server sees the applied state in cmd_result itself.
+            if resp.ok && modifying && resp.data.is_none() {
+                if let Some(p) = port {
+                    match c.port_info(p) {
+                        Ok(info) => resp.data = Some(Data::Port(info)),
+                        Err(e) => tracing::warn!("port_info({p}) after cmd: {e:#}"),
+                    }
+                }
             }
             let mut rev = cur;
             if resp.ok && needs_rev {
@@ -781,10 +828,13 @@ where
             (r, ok && modifying)
         })
         .await;
-        self.send(&Envelope::reply("cmd_result", &env.id, res))
+        // Reply first and flush: the server treats this as the authoritative
+        // outcome; follow-up reports are best-effort state refresh.
+        self.send_reply(&Envelope::reply("cmd_result", &env.id, res))
             .await?;
         if changed {
             self.ports_report().await?;
+            let _ = self.stats_report().await;
         }
         Ok(())
     }
@@ -880,14 +930,11 @@ where
             return Ok(());
         }
         let after = self.ssh_sent;
+        let a2 = a.clone();
         let batch = blocking(move || {
-            let mut l = a.log.lock().unwrap();
+            let l = a.log.lock().unwrap();
             let events = l.batch(after);
-            let dropped = if events.is_empty() {
-                0
-            } else {
-                l.take_dropped()
-            };
+            let dropped = if events.is_empty() { 0 } else { l.dropped() };
             SshEvents { dropped, events }
         })
         .await;
@@ -897,7 +944,14 @@ where
         tracing::debug!(count = batch.events.len(), last, "sending ssh_events");
         self.ssh_sent = last;
         self.ssh_inflight = true;
-        self.send(&Envelope::new("ssh_events", batch)).await
+        let dropped = batch.dropped;
+        self.send(&Envelope::new("ssh_events", batch)).await?;
+        // Clear only after a successful send so a failed send still reports
+        // the same dropped count on the next attempt.
+        if dropped > 0 {
+            blocking(move || a2.log.lock().unwrap().consume_dropped(dropped)).await;
+        }
+        Ok(())
     }
 
     async fn handle_ssh_ack(&mut self, env: &Envelope) -> Result<()> {
@@ -933,27 +987,39 @@ where
     }
 
     /// Drain sampled access events (protocol.md 7.6) and send them in
-    /// chunks; `dropped` goes in the first chunk only. No ack: events
-    /// lost on a failed send are not resent.
+    /// chunks; `dropped` goes in the first chunk only. On a failed send,
+    /// unsent events (and the remaining `dropped`) are merged back.
     async fn access_events(&mut self) -> Result<()> {
         let access = self.core.lock().unwrap().access.clone();
+        let access2 = access.clone();
         let (mut dropped, events) = blocking(move || access.lock().unwrap().take()).await;
         if events.is_empty() && dropped == 0 {
             return Ok(());
         }
         tracing::debug!(count = events.len(), dropped, "sending access_events");
-        let mut events = events.into_iter().peekable();
-        loop {
-            let chunk: Vec<_> = events.by_ref().take(msg::MAX_ACCESS_EVENTS).collect();
+        let mut rest = events;
+        while !rest.is_empty() || dropped > 0 {
+            let at = rest.len().min(msg::MAX_ACCESS_EVENTS);
+            let chunk: Vec<_> = rest.drain(..at).collect();
             let batch = msg::AccessEvents {
                 dropped: std::mem::take(&mut dropped),
                 events: chunk,
             };
-            self.send(&Envelope::new("access_events", batch)).await?;
-            if events.peek().is_none() {
+            if let Err(e) = self
+                .send(&Envelope::new("access_events", batch.clone()))
+                .await
+            {
+                let put_back = batch.dropped;
+                let mut unsent = batch.events;
+                unsent.append(&mut rest);
+                blocking(move || access2.lock().unwrap().merge(put_back, unsent)).await;
+                return Err(e);
+            }
+            if rest.is_empty() {
                 return Ok(());
             }
         }
+        Ok(())
     }
 
     /// Unknown types: v1 servers send no other requests, so only log.
@@ -981,7 +1047,10 @@ where
         let mut deadline = Instant::now() + READ_DEADLINE;
         loop {
             let ssh_due = self.ssh_due;
+            // Prefer server frames (sync / cmd) over periodic reports so a
+            // policy change is applied and answered as soon as it arrives.
             tokio::select! {
+                biased;
                 r = self.read() => {
                     deadline = Instant::now() + READ_DEADLINE;
                     match r? {
@@ -994,18 +1063,6 @@ where
                     let _ = self.ws.send(close_frame(4009, "heartbeat timeout")).await;
                     return Err(anyhow!("no data from server for {}s", READ_DEADLINE.as_secs()));
                 }
-                _ = ping.tick() => self.ws.send(Message::Ping(Vec::new().into())).await?,
-                _ = stats.tick() => {
-                    self.stats_report().await?;
-                    self.access_events().await?;
-                }
-                _ = ports.tick() => self.ports_report().await?,
-                _ = procs.tick() => self.procs_report(true).await?,
-                _ = async { match &ssh { Some(a) => a.notify.notified().await, None => (&mut never).await } } => {
-                    self.ssh_due.get_or_insert(Instant::now() + SSH_DELAY);
-                }
-                _ = sleep_until(ssh_due.unwrap_or(deadline)), if ssh_due.is_some() => self.ssh_send().await?,
-                _ = up.notify.notified() => self.upgrade_events().await?,
                 m = rx.recv() => match m {
                     Some(ToClient::Op(op)) => self.send_op(op).await?,
                     Some(ToClient::PortsChanged) => self.ports_report().await?,
@@ -1025,6 +1082,18 @@ where
                         return Ok(());
                     }
                 },
+                _ = ping.tick() => self.ws.send(Message::Ping(Vec::new().into())).await?,
+                _ = stats.tick() => {
+                    self.stats_report().await?;
+                    self.access_events().await?;
+                }
+                _ = ports.tick() => self.ports_report().await?,
+                _ = procs.tick() => self.procs_report(true).await?,
+                _ = async { match &ssh { Some(a) => a.notify.notified().await, None => (&mut never).await } } => {
+                    self.ssh_due.get_or_insert(Instant::now() + SSH_DELAY);
+                }
+                _ = sleep_until(ssh_due.unwrap_or(deadline)), if ssh_due.is_some() => self.ssh_send().await?,
+                _ = up.notify.notified() => self.upgrade_events().await?,
             }
         }
     }
@@ -1032,11 +1101,16 @@ where
     async fn dispatch(&mut self, env: &Envelope) -> Result<()> {
         match env.kind.as_str() {
             "sync" => {
-                self.handle_sync(env).await?;
-                if self.store.lock().unwrap().state.synced && self.end.synced_at.is_none() {
+                // Confirm an upgrade only after a successful sync_result, never
+                // on a parse/apply failure that left a stale synced flag.
+                let ok = self.handle_sync(env).await?;
+                if ok && self.end.synced_at.is_none() {
                     self.end.synced_at = Some(Instant::now());
                     if self.upgrade.confirm() {
-                        self.upgrade_events().await?;
+                        if let Some(ev) = self.upgrade.succeeded_event() {
+                            self.send(&Envelope::new("event", ev)).await?;
+                            self.upgrade.ack_succeeded();
+                        }
                     }
                 }
                 Ok(())
@@ -1104,6 +1178,10 @@ async fn run<B, S>(
                     }
                 }
                 .await;
+                {
+                    let access = s.core.lock().unwrap().access.clone();
+                    access.lock().unwrap().set_live(false);
+                }
                 if let Err(e) = r {
                     tracing::warn!("remote session ended: {e:#}");
                 } else if !s.end.stop {

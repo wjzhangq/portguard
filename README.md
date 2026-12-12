@@ -58,7 +58,8 @@ pgctl ──Unix socket──▶ portguard 守护进程（src/daemon.rs、src/op
 | `auth.rs` | `SO_PEERCRED` 取 uid，按 NSS 查询用户组，判定只读/管理权限 |
 | `procfs.rs` | 从 `/proc` 读取监听端口、端口对应的进程（含 Docker 容器）、默认网关、ARP 表、全局 IPv6 地址 |
 | `conntrack.rs` | ctnetlink：列出和删除 IPv4 连接跟踪记录 |
-| `nflog.rs` / `samples.rs` | 绑定 NFLOG group（自动选择）接收采样报文；内存中按端口、IP/MAC 聚合，LRU 淘汰 |
+| `nflog.rs` / `samples.rs` / `access.rs` | 绑定 NFLOG group（自动选择）接收 monitor 采样与访问事件；内存中按端口、IP/MAC 聚合，LRU 淘汰 |
+| `remote/` | 远程管理客户端：WebSocket 会话、策略同步、SSH 登录审计、访问事件上报、二进制升级与回滚 |
 
 ### 内核规则结构
 
@@ -77,9 +78,13 @@ table ip portguard
                   accept
     monitor 端口在每条判定规则前另加一条只记录的规则：
                   [limit rate N/second] log prefix "pg:<端口>:a|b" group <G>
+    配置了 server 且 sample.access_rate > 0 时，另加访问事件规则：
+                  [limit rate A/second] log prefix "pg:<端口>:x|w|m" group <G>
+                  # x=黑名单丢弃，w=白名单放行，m=白名单未命中
 ```
 
 - 记录规则不带判定，限速未命中时报文继续走后面的判定规则，采样不影响放行/拒绝。
+- `access_rate` 是**每条**访问日志规则各自的上限（默认 5 包/秒），不是全局总上限；`0` 关闭访问事件。与 `sample.rate` 的 `0` = 不限速不同。
 
 - 受管端口 = 配置中的端口 ∪ `protected_ports` ∪ 当前监听端口。
 - IP 集合为 interval set，支持 CIDR；黑名单集合带 timeout 标志，过期由内核完成。
@@ -171,7 +176,8 @@ gateway_macs:
 sample:
   max_sources_per_port: 1000
   max_age: 7d
-  rate: 100
+  rate: 100                     # monitor 采样限速；0 = 不限
+  access_rate: 5                # 访问事件每条规则限速；0 = 关闭；需配置 server
 server:                         # 远程管理服务端（可选），不配置则不连接
   url: wss://pg.example.com/ws
 

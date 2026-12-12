@@ -55,9 +55,8 @@ pub fn run(path: &Path) -> Result<i32> {
     if unsafe { libc::geteuid() } != 0 {
         bail!("root privileges required");
     }
-    // Validate before touching the kernel; startup refuses an invalid config.
-    let loaded = config::load(path)?;
-    init_logging(&loaded.config.log_level);
+    // Upgrade rollback must run even when config.yaml is invalid: a bad new
+    // binary that rejects the old config must still count starts / roll back.
     let upgrade_state_dir =
         std::env::var_os(STATE_DIR_ENV).map_or_else(|| PathBuf::from(DEFAULT_DIR), PathBuf::from);
     let upgrade = Arc::new(upgrade::Upgrade::detect(&upgrade_state_dir));
@@ -65,6 +64,9 @@ pub fn run(path: &Path) -> Result<i32> {
         upgrade::Start::Run => {}
         upgrade::Start::Exit => return Ok(EXIT_UPGRADE),
     }
+    // Validate before touching the kernel; startup refuses an invalid config.
+    let loaded = config::load(path)?;
+    init_logging(&loaded.config.log_level);
     // Held until exit; a second daemon fails here before touching the kernel.
     let _pid = lock_pid_file(Path::new(PID_FILE))?;
     tokio::runtime::Builder::new_multi_thread()
@@ -161,10 +163,13 @@ fn start_nflog(
         .name("nflog".into())
         .spawn(move || loop {
             match listener.recv() {
-                Ok(events) => {
+                Ok((events, overruns)) => {
                     let now = chrono::Utc::now();
                     let mut s = samples.lock().unwrap();
                     let mut a = access.lock().unwrap();
+                    if overruns > 0 {
+                        a.add_dropped(overruns);
+                    }
                     for e in events {
                         if e.kind.is_sample() {
                             s.record(&e, now);

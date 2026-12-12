@@ -19,7 +19,7 @@
 | 帧类型   | 只用文本帧，每帧一条 UTF-8 JSON 消息。收到二进制帧时以 `1003` 关闭 |
 | 单帧上限 | 1 MiB。超限时接收方以 `1009` 关闭                            |
 | 心跳     | 客户端每 20 秒发送 WebSocket Ping；60 秒内未收到任何帧（含 Pong）即视为断线并重连。服务端同样可以发送 Ping，客户端自动回复 Pong |
-| 处理顺序 | 客户端按收到的顺序逐条处理服务端消息，一条处理完再处理下一条。`upgrade` 在回复 `cmd_result` 后即算处理完，下载和替换在会话循环之外进行，见 8.6 节 |
+| 处理顺序 | 客户端按收到的顺序逐条处理服务端消息，一条处理完再处理下一条。会话循环**优先读取服务端帧**（`sync` / `cmd`），再处理定时上报与本地事件，避免策略下发被 `stats_report` 等拖慢。`upgrade` 在回复 `cmd_result` 后即算处理完，下载和替换在会话循环之外进行，见 8.6 节 |
 
 ### 1.1 客户端配置
 
@@ -346,7 +346,7 @@ loop:
     "policy": {
       "default_mode": "allow",
       "gateway_macs": ["00:11:22:33:44:55"],
-      "sample": { "max_sources_per_port": 1000, "max_age": "7d", "rate": 100 },
+      "sample": { "max_sources_per_port": 1000, "max_age": "7d", "rate": 100, "access_rate": 5 },
       "ports": [
         {
           "port": 8080,
@@ -377,7 +377,7 @@ loop:
 | --------------------------------- | ------------------------------------------------------------ |
 | `default_mode`                    | 未配置端口的模式，`deny` / `allow` / `monitor`               |
 | `gateway_macs`                    | 额外的网关 MAC，与自动探测的网关 MAC 合并                    |
-| `sample`                          | 采样参数，含义同配置文件的 `sample` 段                       |
+| `sample`                          | 采样参数，含义同配置文件的 `sample` 段（含 `access_rate`）   |
 | `ports[].port`                    | 端口号 1-65535。用数组而非对象，因为 JSON 对象的键只能是字符串 |
 | `ports[].mode`                    | 省略时使用 `default_mode`                                    |
 | `ports[].mac_only`                | 仅 `deny` 模式有效，默认 `false`                             |
@@ -747,26 +747,27 @@ pgctl 的修改类命令和 `pgctl reload` 执行成功后，立即在本地生�
 
 | 字段 | 说明 |
 | ---- | ---- |
-| `dropped` | 本周期内因端口已满（`max_sources_per_port`）而被拒绝的新 `(kind, ip, mac)` 组合的采样次数，所有端口合计一个值。分块时只有第一块带实际值，后续块为 `0` |
+| `dropped` | 本周期内无法归因到具体 `(kind, ip, mac)` 的丢失次数（例如 NFLOG 套接字 `ENOBUFS` 溢出，或发送失败回灌时再次被挤出的条目），所有端口合计。分块时只有第一块带实际值，后续块为 `0` |
 | `events` | 访问事件数组，按 `port` 升序、同端口内按 `samples` 降序排列 |
 | `port` | 端口号 |
 | `kind` | `blacklist_drop` / `whitelist_miss` / `whitelist_accept` |
 | `ip` | 来源 IPv4 地址 |
 | `mac` | 来源 MAC 地址，可选。没有 MAC 或 MAC 为网关时省略该字段 |
 | `samples` | 采样计数（实际被打上 NFLOG 标记的数据包数量）。由于内核 `limit` 表达式的每秒上限机制，该数值反映采样后的计数，而非原始总次数。|
-| `sample_rate` | 内核 NFLOG 规则的 `limit` 速率（包/秒），即 `sample.access_rate` 的配置值 |
+| `sample_rate` | 产生该组合时，对应内核 NFLOG 规则的 `limit` 速率（包/秒/规则），等于当时的 `sample.access_rate` |
 | `first_seen` | 该 `(port, kind, ip, mac)` 组合首次被采样的时间（UTC，ISO 8601） |
 | `last_seen` | 该 `(port, kind, ip, mac)` 组合最后一次被采样的时间（UTC，ISO 8601） |
 
 说明：
 
 - `samples` 是采样后的计数，不是原始总次数；原始总次数无法从客户端获知。服务端应将 `samples` 视为带固定速率的采样值，而非估计值。精确的每端口总次数（新建连接数）仍在 `stats_report` 的 `blacklisted` / `allowed` / `dropped` 字段中上报。
-- `sample_rate` 等于客户端配置的 `sample.access_rate`（默认 5 包/秒）。
-- 每个端口最多记录 `max_sources_per_port` 个不同的 `(kind, ip, mac)` 组合（默认 1000）。端口已满时，新组合的采样计入 `dropped`，已有组合继续累加。
-- 事件仅存储在内存中；客户端重启或长时间断线后，期间的事件永久丢失。
-- 事件在每次 `stats_report` 时发送，与 `ssh_events` 不同，**不等待服务端应答**（`access_events` 消息无应答）。
+- `access_rate`（默认 5）是**每条**访问日志 nftables 规则各自的 `limit`（包/秒），不是进程级全局上限。`deny` 端口可有 IP 命中、MAC 命中、未命中最多三条规则，`allow` / `monitor` 端口的黑名单命中可有 IP / MAC 两条；因此单端口合计采样上限约为 `access_rate × 规则数`。`sample_rate` 字段报告的是单条规则的配置值。
+- 每个端口最多记录 `max_sources_per_port` 个不同的 `(kind, ip, mac)` 组合（默认 1000）。端口已满时按 LRU（最久未见）淘汰，与 monitor 采样一致；已有组合继续累加。
+- 事件仅在已建立的远程会话中记录；断线期间和守护进程重启期间的事件不缓存，永久丢失。
+- 事件在每次 `stats_report` 时发送，与 `ssh_events` 不同，**不等待服务端应答**（`access_events` 消息无应答）。同一次发送若中途失败，未发出的事件会回灌到内存，随下次 `stats_report` 再发。
 - 每条消息最多 1000 条事件，超出时分多条消息发送；只有第一条带实际的 `dropped`，后续为 `0`。本周期没有事件且 `dropped` 为 `0` 时不发送。
 - 网关 MAC（检测到的和配置的）上报时省略 `mac`。来源属于检测到的 Docker 桥接子网时不记录。
+- `sample.access_rate` 为 `0` 时关闭访问事件（与 `sample.rate` 的 `0` = 不限速含义不同）。可通过本地配置或 `sync` 的 `policy.sample.access_rate` 修改。
 
 ## 8. 服务端指令
 
@@ -798,8 +799,22 @@ pgctl 的修改类命令和 `pgctl reload` 执行成功后，立即在本地生�
   "data": {
     "ok": true,
     "revision": 43,
-    "messages": ["port 8080 whitelist: added 10.0.2.0/24 (vpn)"],
-    "result": null
+    "messages": ["added to whitelist of port 8080 as #2: 10.0.2.0/24 (vpn)"],
+    "result": {
+      "type": "port",
+      "port": 8080,
+      "mode": "deny",
+      "configured": true,
+      "protected": false,
+      "mac_only": false,
+      "open": true,
+      "sampling": null,
+      "whitelist": [
+        {"index": 1, "ip": "10.0.0.0/8", "mac": null, "comment": null, "expires_at": null},
+        {"index": 2, "ip": "10.0.2.0/24", "mac": null, "comment": "vpn", "expires_at": null}
+      ],
+      "blacklist": []
+    }
   }
 }
 ```
@@ -809,6 +824,7 @@ pgctl 的修改类命令和 `pgctl reload` 执行成功后，立即在本地生�
 - `operator` 是服务端操作人，写入客户端审计日志，调用方记为 `remote:<operator>`。
 - `cmd_result.data` 对应 pgctl 的 `Response`：`ok`、`error`、`messages`，查询结果放在 `result` 中，结构同 `proto.rs` 的 `Data`。
 - `revision` 是执行后客户端的当前修订号。
+- **尽快执行与回传：** 收到修改类 `cmd` 后，客户端先校验并提交到内核与配置文件，再立即发送并 flush `cmd_result`（不缓冲等待后续上报）。成功且针对单一端口时，`result` 带上变更后的端口快照（`type: "port"`，同 `config_get`），便于服务端在 UI 中立刻展示生效结果。随后再发送 `ports_report` 和 `stats_report` 刷新全局视图；这两份上报失败不影响已返回的 `cmd_result`。
 - 客户端 30 秒内未返回 `cmd_result` 时，服务端可认为该指令结果未知，下发 `sync` 对齐状态。`upgrade` 的这 30 秒只覆盖接受或拒绝；下载和替换的结果走 `event`，不占用这 30 秒。
 
 ### 8.2 查询类指令
@@ -1079,11 +1095,11 @@ pgctl 的修改类命令和 `pgctl reload` 执行成功后，立即在本地生�
 标记文件至少记录 `upgrade_id`、`from`、`to`、`sha256`、旧文件路径、阶段、启动次数和确认截止时间。
 
 - 新进程每启动一次，标记里的启动次数加 1。第 4 次启动视为新版本反复崩溃，回滚，`stage` 为 `start`。
-- 新版本第一次 `sync_result` 为 `ok: true` 后确认：删除 `.old` 和标记文件，发送 `upgrade_succeeded`。这是唯一的成功信号。`hello.agent_version` 变成目标版本还不算成功。
+- 新版本第一次 `sync_result` 为 `ok: true` 后确认：删除 `.old`，把标记改为已成功，发送 `upgrade_succeeded`；**发送成功后才删除标记**。这是唯一的成功信号。若发送前崩溃，下次 `welcome` 会凭标记重发。`hello.agent_version` 变成目标版本还不算成功。
 - 新进程启动后 120 秒内没有成功 `sync_result`，回滚，`stage` 为 `confirm`。
 - 回滚把 `.old` 换回可执行文件，标记改为已回滚，再以退出码 75 退出。旧版本收到 `welcome` 后发送 `upgrade_rolled_back`，然后删除标记，不必等 `sync`。
 
-断线时未发出的升级事件留在本地，下次会话在 `welcome` 之后补发。每条都带原来的 `upgrade_id`。
+断线时未发出的升级事件留在本地（进度/失败在内存，成功与回滚凭标记文件），下次会话在 `welcome` 之后补发。每条都带原来的 `upgrade_id`。
 
 **事件字段**
 
@@ -1157,8 +1173,10 @@ S→C  cmd          {cmd:"set_mode", revision:43,
                    args:{port:8080, mode:"deny", force:false, keep_established:false}}
 C→S  cmd_result   {ok:false, revision:42, error:{code:"need_force", message:"..."}}
 S→C  cmd          {cmd:"set_mode", revision:43, args:{..., force:true}}
-C→S  cmd_result   {ok:true, revision:43, messages:[...]}
+C→S  cmd_result   {ok:true, revision:43, messages:[...],
+                   result:{type:"port", port:8080, mode:"deny", whitelist:[], ...}}
 C→S  ports_report {revision:43, ports:[...]}
+C→S  stats_report {stats:[...]}
 S→C  cmd          {cmd:"samples", args:{port:9000, limit:500}}
 C→S  cmd_result   {ok:true, result:{type:"samples", total:1287, samples:[...]}}
      …… 网络中断；本地执行 pgctl，记为操作 126、127 ……

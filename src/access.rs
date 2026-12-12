@@ -1,6 +1,7 @@
 //! In-memory store of sampled access events (blacklist drop, whitelist
 //! accept / miss) reported to the remote server (protocol.md 7.6).
-//! Drained on every stats tick; data is lost on restart by design.
+//! Events are recorded only while a remote session is live; drained on
+//! every stats tick. Data is lost on restart and while disconnected.
 
 use chrono::{DateTime, Utc};
 use std::collections::{BTreeMap, HashMap};
@@ -13,6 +14,7 @@ use crate::types::{Mac, Net};
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Agg {
     samples: u64,
+    sample_rate: u32,
     first_seen: DateTime<Utc>,
     last_seen: DateTime<Utc>,
 }
@@ -23,13 +25,15 @@ type Key = (AccessKind, Ipv4Addr, Option<Mac>);
 pub struct AccessLog {
     /// Max distinct (kind, ip, mac) keys per port between two drains.
     pub max_per_port: usize,
-    /// Kernel log rate (packets/s) reported with each event.
+    /// Kernel log rate (packets/s per rule) stamped on new keys.
     pub sample_rate: u32,
     /// Gateway MACs (detected and configured); reported as no MAC.
     pub gateways: Vec<Mac>,
     /// Docker bridge subnets whose sources are ignored.
     pub ignored_nets: Vec<Net>,
-    /// New keys rejected because their port was full.
+    /// When false, [`AccessLog::record`] is a no-op (no remote session).
+    live: bool,
+    /// New keys rejected / NFLOG overruns since the last drain.
     dropped: u64,
     ports: BTreeMap<u16, HashMap<Key, Agg>>,
 }
@@ -51,13 +55,44 @@ impl AccessLog {
             sample_rate,
             gateways: Vec::new(),
             ignored_nets: Vec::new(),
+            live: false,
             dropped: 0,
             ports: BTreeMap::new(),
         }
     }
 
-    /// Count one event. Monitor samples and Docker-internal sources are ignored.
+    /// Start (or resume) recording for a connected session. Clears any
+    /// events accumulated while disconnected.
+    pub fn set_live(&mut self, live: bool) {
+        if live != self.live {
+            self.clear();
+        }
+        self.live = live;
+    }
+
+    pub fn is_live(&self) -> bool {
+        self.live
+    }
+
+    /// Drop all events and the dropped counter.
+    pub fn clear(&mut self) {
+        self.dropped = 0;
+        self.ports.clear();
+    }
+
+    /// Count NFLOG socket overruns (or other unattributed losses).
+    pub fn add_dropped(&mut self, n: u64) {
+        if self.live && n > 0 {
+            self.dropped = self.dropped.saturating_add(n);
+        }
+    }
+
+    /// Count one event. No-op while disconnected, when `max_per_port` is 0,
+    /// for monitor samples, or for Docker-internal sources.
     pub fn record(&mut self, e: &Event, now: DateTime<Utc>) {
+        if !self.live || self.max_per_port == 0 {
+            return;
+        }
         let Some(kind) = access_kind(e.kind) else {
             return;
         };
@@ -65,16 +100,30 @@ impl AccessLog {
             return;
         }
         let mac = e.mac.filter(|m| !self.gateways.contains(m));
+        let rate = self.sample_rate;
         let port = self.ports.entry(e.port).or_default();
         let key = (kind, e.src, mac);
         if let Some(a) = port.get_mut(&key) {
             a.samples += 1;
             a.last_seen = now;
-        } else if port.len() < self.max_per_port {
+            return;
+        }
+        if port.len() >= self.max_per_port {
+            // LRU: evict the source seen least recently, like Samples.
+            if let Some(k) = port
+                .iter()
+                .min_by_key(|(_, a)| a.last_seen)
+                .map(|(k, _)| *k)
+            {
+                port.remove(&k);
+            }
+        }
+        if port.len() < self.max_per_port {
             port.insert(
                 key,
                 Agg {
                     samples: 1,
+                    sample_rate: rate,
                     first_seen: now,
                     last_seen: now,
                 },
@@ -84,11 +133,53 @@ impl AccessLog {
         }
     }
 
+    /// Put back events that could not be sent. Respects the per-port cap
+    /// with LRU eviction; `dropped` is added to the counter.
+    pub fn merge(&mut self, dropped: u64, events: Vec<AccessEvent>) {
+        self.dropped = self.dropped.saturating_add(dropped);
+        for e in events {
+            let port = self.ports.entry(e.port).or_default();
+            let key = (e.kind, e.ip, e.mac);
+            if let Some(a) = port.get_mut(&key) {
+                a.samples = a.samples.saturating_add(e.samples);
+                if e.first_seen < a.first_seen {
+                    a.first_seen = e.first_seen;
+                }
+                if e.last_seen > a.last_seen {
+                    a.last_seen = e.last_seen;
+                }
+                continue;
+            }
+            if port.len() >= self.max_per_port {
+                if let Some(k) = port
+                    .iter()
+                    .min_by_key(|(_, a)| a.last_seen)
+                    .map(|(k, _)| *k)
+                {
+                    port.remove(&k);
+                    self.dropped = self.dropped.saturating_add(1);
+                }
+            }
+            if port.len() < self.max_per_port {
+                port.insert(
+                    key,
+                    Agg {
+                        samples: e.samples,
+                        sample_rate: e.sample_rate,
+                        first_seen: e.first_seen,
+                        last_seen: e.last_seen,
+                    },
+                );
+            } else {
+                self.dropped = self.dropped.saturating_add(1);
+            }
+        }
+    }
+
     /// Drain all events and the dropped count. Events are sorted by port,
     /// then by samples descending.
     pub fn take(&mut self) -> (u64, Vec<AccessEvent>) {
         let dropped = std::mem::take(&mut self.dropped);
-        let rate = self.sample_rate;
         let mut out = Vec::new();
         for (port, m) in std::mem::take(&mut self.ports) {
             let mut v: Vec<AccessEvent> = m
@@ -99,7 +190,7 @@ impl AccessLog {
                     ip,
                     mac,
                     samples: a.samples,
-                    sample_rate: rate,
+                    sample_rate: a.sample_rate,
                     first_seen: a.first_seen,
                     last_seen: a.last_seen,
                 })
@@ -130,9 +221,15 @@ mod tests {
         }
     }
 
+    fn live_log(max: usize, rate: u32) -> AccessLog {
+        let mut log = AccessLog::new(max, rate);
+        log.set_live(true);
+        log
+    }
+
     #[test]
     fn aggregates_and_drains() {
-        let mut log = AccessLog::new(100, 5);
+        let mut log = live_log(100, 5);
         let later = t0() + chrono::Duration::seconds(3);
         log.record(&ev(80, [1, 1, 1, 1], None, LogKind::BlacklistDrop), t0());
         log.record(&ev(80, [1, 1, 1, 2], None, LogKind::BlacklistDrop), t0());
@@ -159,7 +256,7 @@ mod tests {
 
     #[test]
     fn gateway_and_docker_filters() {
-        let mut log = AccessLog::new(100, 5);
+        let mut log = live_log(100, 5);
         log.gateways = vec!["00:00:5e:00:01:01".parse().unwrap()];
         log.ignored_nets = vec!["172.17.0.0/16".parse().unwrap()];
         let gw = Some("00:00:5e:00:01:01");
@@ -175,23 +272,83 @@ mod tests {
     }
 
     #[test]
-    fn per_port_cap_counts_dropped() {
-        let mut log = AccessLog::new(2, 5);
-        for last in 1..=4u8 {
-            log.record(
-                &ev(80, [10, 0, 0, last], None, LogKind::WhitelistMiss),
-                t0(),
-            );
-        }
-        // Existing keys keep counting when the port is full.
+    fn per_port_lru_when_full() {
+        let mut log = live_log(2, 5);
         log.record(&ev(80, [10, 0, 0, 1], None, LogKind::WhitelistMiss), t0());
+        log.record(
+            &ev(80, [10, 0, 0, 2], None, LogKind::WhitelistMiss),
+            t0() + chrono::Duration::seconds(1),
+        );
+        // Evicts the oldest (10.0.0.1) to make room.
+        log.record(
+            &ev(80, [10, 0, 0, 3], None, LogKind::WhitelistMiss),
+            t0() + chrono::Duration::seconds(2),
+        );
+        // Existing keys keep counting.
+        log.record(
+            &ev(80, [10, 0, 0, 2], None, LogKind::WhitelistMiss),
+            t0() + chrono::Duration::seconds(3),
+        );
         // The cap is per port.
         log.record(&ev(81, [10, 0, 0, 9], None, LogKind::WhitelistMiss), t0());
         let (dropped, v) = log.take();
-        assert_eq!(dropped, 2);
+        assert_eq!(dropped, 0);
         assert_eq!(v.len(), 3);
-        assert_eq!((v[0].ip, v[0].samples), (Ipv4Addr::new(10, 0, 0, 1), 2));
-        // The dropped counter resets on take.
-        assert_eq!(log.take().0, 0);
+        let ips: Vec<_> = v.iter().map(|e| e.ip).collect();
+        assert!(ips.contains(&Ipv4Addr::new(10, 0, 0, 2)));
+        assert!(ips.contains(&Ipv4Addr::new(10, 0, 0, 3)));
+        assert!(ips.contains(&Ipv4Addr::new(10, 0, 0, 9)));
+        assert!(!ips.contains(&Ipv4Addr::new(10, 0, 0, 1)));
+        assert_eq!(
+            v.iter()
+                .find(|e| e.ip == Ipv4Addr::new(10, 0, 0, 2))
+                .unwrap()
+                .samples,
+            2
+        );
+    }
+
+    #[test]
+    fn offline_and_max_zero_are_noop() {
+        let mut log = AccessLog::new(100, 5);
+        log.record(&ev(80, [1, 1, 1, 1], None, LogKind::BlacklistDrop), t0());
+        assert_eq!(log.take(), (0, vec![]));
+        let mut log = live_log(0, 5);
+        log.record(&ev(80, [1, 1, 1, 1], None, LogKind::BlacklistDrop), t0());
+        assert_eq!(log.take(), (0, vec![]));
+    }
+
+    #[test]
+    fn set_live_clears_and_merge_restores() {
+        let mut log = live_log(100, 5);
+        log.record(&ev(80, [1, 1, 1, 1], None, LogKind::BlacklistDrop), t0());
+        log.set_live(false);
+        assert_eq!(log.take(), (0, vec![]));
+        log.set_live(true);
+        log.record(&ev(80, [1, 1, 1, 2], None, LogKind::BlacklistDrop), t0());
+        let (dropped, events) = log.take();
+        assert_eq!(events.len(), 1);
+        log.merge(dropped, events);
+        let (d2, v2) = log.take();
+        assert_eq!(d2, 0);
+        assert_eq!(v2.len(), 1);
+        assert_eq!(v2[0].ip, Ipv4Addr::new(1, 1, 1, 2));
+    }
+
+    #[test]
+    fn sample_rate_stamped_at_record() {
+        let mut log = live_log(100, 5);
+        log.record(&ev(80, [1, 1, 1, 1], None, LogKind::BlacklistDrop), t0());
+        log.sample_rate = 20;
+        log.record(&ev(80, [1, 1, 1, 2], None, LogKind::BlacklistDrop), t0());
+        let (_, v) = log.take();
+        let r = |ip: [u8; 4]| {
+            v.iter()
+                .find(|e| e.ip == Ipv4Addr::from(ip))
+                .unwrap()
+                .sample_rate
+        };
+        assert_eq!(r([1, 1, 1, 1]), 5);
+        assert_eq!(r([1, 1, 1, 2]), 20);
     }
 }

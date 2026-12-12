@@ -24,7 +24,8 @@ gateway_macs: []                # extra gateway MACs
 sample:
   max_sources_per_port: 1000    # max sources recorded per port
   max_age: 7d                   # evict sources not seen for this long
-  rate: 100                     # max new connections sampled per port per second, 0 = unlimited
+  rate: 100                     # monitor sample limit per port per second, 0 = unlimited
+  access_rate: 5                # access-event limit per log rule per second, 0 = off (needs server)
 
 ports: {}
 "#;

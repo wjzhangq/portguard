@@ -56,6 +56,7 @@ pub fn policy_of(config: &Config, sampling: &BTreeMap<u16, SampleCtl>) -> Policy
             max_sources_per_port: config.sample.max_sources_per_port,
             max_age: config.sample.max_age.to_string(),
             rate: config.sample.rate,
+            access_rate: config.sample.access_rate,
         },
         ports: ports.into_values().collect(),
     }
@@ -188,6 +189,7 @@ pub fn apply_sync<B: Backend, S: Sys>(
             c.sample.max_sources_per_port = policy.sample.max_sources_per_port;
             c.sample.max_age = max_age;
             c.sample.rate = policy.sample.rate;
+            c.sample.access_rate = policy.sample.access_rate;
             c.ports = ports;
             Ok(())
         });
@@ -326,6 +328,7 @@ mod tests {
                 max_sources_per_port: 500,
                 max_age: "1day".into(),
                 rate: 50,
+                access_rate: 5,
             },
             ports,
         }
