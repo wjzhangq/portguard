@@ -518,6 +518,7 @@ pgctl 的修改类命令和 `pgctl reload` 执行成功后，立即在本地生�
 - `sync_result` 之后立即发送一次；
 - 监听端口集合变化时（守护进程每 2 秒检查一次），合并 2 秒内的变化后发送；
 - 策略变化后（`sync`、修改类 `cmd`、本地修改）；
+- 每次 `stats_report` 时，若任一端口的 `last_access_at` 与上一次 `ports_report` 不同，则随后发送一次；
 - 每 300 秒兜底发送一次。
 
 ```json
@@ -537,7 +538,9 @@ pgctl 的修改类命令和 `pgctl reload` 执行成功后，立即在本地生�
         "port": 9000, "tcp": true, "udp": true, "open": true,
         "mode": "monitor", "configured": true, "protected": false, "mac_only": false,
         "whitelist": 0, "blacklist": 1,
-        "sampling": { "enabled": true, "rate": 50, "nflog_group": 3, "unavailable": null }
+        "sampling": { "enabled": true, "rate": 50, "nflog_group": 3, "unavailable": null },
+        "listen_since": "2026-12-09T07:12:40Z",
+        "last_access_at": "2026-12-09T07:59:58Z", "last_access_ip": "203.0.113.7"
       }
     ]
   }
@@ -555,6 +558,10 @@ pgctl 的修改类命令和 `pgctl reload` 执行成功后，立即在本地生�
 | `whitelist` / `blacklist` | 名单条目数；完整名单用 `config_get` 查询                     |
 | （无进程信息）            | `ports_report` 不含监听进程。进程信息由 `procs_report` 单独上报（见 7.4 节），也可用 `procs` 指令即时查询（见 8.5 节） |
 | `sampling`                | 非 `monitor` 端口为 `null`；字段同 `proto.rs` 的 `SampleState` |
+| `listen_since`            | 可选，RFC 3339 UTC。守护进程首次观察到该端口处于监听的时间（2 秒轮询粒度）；守护进程启动时已在监听的端口取启动后第一次检查的时间，不是进程启动时间。端口关闭后清除，重新监听时重新计时。未监听时省略 |
+| `last_access_at` / `last_access_ip` | 可选。最近一次被 NFLOG 记录的外部访问的时间和源 IPv4，包括被本机拒绝的访问（黑名单丢弃、白名单未命中）。来源为 `monitor` 端口的采样，以及 `sample.access_rate > 0` 时的访问日志规则，因此受采样限速影响。`allow` 端口上被放行的流量不记录，此类端口只反映黑名单丢弃。忽略 Docker 内部网段来源。保存在内存中，守护进程重启后清空；没有记录时省略 |
+
+旧版本客户端不发送这三个字段，服务端应按缺省处理。
 
 ### 7.2 `stats_report`
 

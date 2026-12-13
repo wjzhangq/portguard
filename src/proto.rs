@@ -3,6 +3,7 @@
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use std::net::Ipv4Addr;
 
 use crate::samples::Source;
 use crate::types::{Mac, Mode, Net};
@@ -315,6 +316,15 @@ pub struct PortInfo {
     pub sampling: Option<SampleState>,
     pub whitelist: Vec<RuleRow>,
     pub blacklist: Vec<RuleRow>,
+    /// When the daemon first saw the port listening; `None` when closed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub listen_since: Option<DateTime<Utc>>,
+    /// Latest logged access (accepted or denied) since the daemon started.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_access_at: Option<DateTime<Utc>>,
+    /// Source IP of the latest logged access.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_access_ip: Option<Ipv4Addr>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

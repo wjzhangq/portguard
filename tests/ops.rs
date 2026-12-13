@@ -24,10 +24,15 @@ struct FakeSys {
     docker_nets: Vec<Net>,
     counters: RefCell<BTreeMap<u16, ChainCounters>>,
     owners: Vec<PortOwner>,
+    /// Port 80 stops listening while set.
+    closed: std::cell::Cell<bool>,
 }
 
 impl Sys for FakeSys {
     fn listening(&self) -> BTreeMap<u16, Protos> {
+        if self.closed.get() {
+            return BTreeMap::new();
+        }
         BTreeMap::from([(
             80,
             Protos {
@@ -334,6 +339,28 @@ fn list_and_config_get() {
     };
     assert_eq!((info.mode, info.whitelist.len()), (Mode::Deny, 1));
     assert!(Request::Reload.is_admin() && !Request::List.is_admin());
+}
+
+#[test]
+fn listen_since_survives_ticks_and_resets_on_reopen() {
+    let (_d, mut c) = setup(FakeSys::default());
+    let since = |c: &mut Core<MemoryBackend, FakeSys>| {
+        let r = c.handle(&admin(), Request::ConfigGet { port: 80 });
+        let Some(Data::Port(info)) = r.data else {
+            panic!("{r:?}")
+        };
+        info.listen_since
+    };
+    let first = since(&mut c).expect("open port has listen_since");
+    c.tick();
+    assert_eq!(since(&mut c), Some(first));
+    c.sys.closed.set(true);
+    c.tick();
+    assert_eq!(since(&mut c), None);
+    std::thread::sleep(Duration::from_millis(5));
+    c.sys.closed.set(false);
+    c.tick();
+    assert!(since(&mut c).unwrap() > first);
 }
 
 #[test]

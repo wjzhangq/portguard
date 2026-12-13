@@ -3,7 +3,7 @@
 //! sampling). Generic over `Backend` and `Sys` so it runs in tests.
 
 use anyhow::{anyhow, bail, Result};
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use std::collections::BTreeMap;
 use std::net::Ipv4Addr;
 use std::sync::{Arc, Mutex};
@@ -80,6 +80,8 @@ pub struct Core<B: Backend, S: Sys> {
     /// Sampled access events waiting for the next remote report.
     pub access: Arc<Mutex<AccessLog>>,
     pub open: BTreeMap<u16, Protos>,
+    /// When each open port was first seen listening by this daemon.
+    pub open_since: BTreeMap<u16, DateTime<Utc>>,
     /// Why sampling is unavailable (NFLOG bind failed), shown by `config get`.
     pub sampling_error: Option<String>,
     /// Why egress detection is unavailable (ctnetlink bind failed), shown by `egress`.
@@ -232,6 +234,7 @@ impl<B: Backend, S: Sys> Core<B, S> {
             open,
             sampling_error: None,
             egress_error: None,
+            open_since: BTreeMap::new(),
             stats_base: BTreeMap::new(),
             expiry_blocked: None,
             egress,
@@ -270,6 +273,11 @@ impl<B: Backend, S: Sys> Core<B, S> {
         let open = self.sys.listening();
         let ports: Vec<u16> = open.keys().copied().collect();
         self.open = open;
+        let now = Utc::now();
+        self.open_since.retain(|p, _| self.open.contains_key(p));
+        for p in &ports {
+            self.open_since.entry(*p).or_insert(now);
+        }
         let mut failed = None;
         if ports != self.state.listening {
             if let Err(e) = self.guarded(|s| s.set_listening(ports)) {
@@ -277,7 +285,6 @@ impl<B: Backend, S: Sys> Core<B, S> {
                 failed = Some(format!("{e:#}"));
             }
         }
-        let now = Utc::now();
         let expired = self.state.config.ports.values().any(|p| {
             p.blacklist
                 .iter()
@@ -307,6 +314,8 @@ impl<B: Backend, S: Sys> Core<B, S> {
             a.ignored_nets = docker.clone();
             a.max_per_port = sc.max_sources_per_port;
             a.sample_rate = sc.access_rate;
+            let (cfg, open) = (&self.state.config, &self.open);
+            a.retain_last(|p| open.contains_key(&p) || cfg.ports.contains_key(&p));
         }
         let mut s = self.samples.lock().unwrap();
         s.gateways = gw;
@@ -875,6 +884,7 @@ impl<B: Backend, S: Sys> Core<B, S> {
         let cfg = &self.state.config;
         let pc = cfg.ports.get(&port).cloned().unwrap_or_default();
         let mode = cfg.port_mode(port);
+        let last = self.access.lock().unwrap().last_access(port);
         let sampling = (mode == Mode::Monitor).then(|| {
             let ctl = self.sample_ctl(port);
             SampleState {
@@ -894,6 +904,9 @@ impl<B: Backend, S: Sys> Core<B, S> {
             sampling,
             whitelist: rows(&pc.whitelist),
             blacklist: rows(&pc.blacklist),
+            listen_since: self.open_since.get(&port).copied(),
+            last_access_at: last.map(|l| l.0),
+            last_access_ip: last.map(|l| l.1),
         })
     }
 }

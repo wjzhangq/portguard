@@ -188,6 +188,7 @@ fn start_nflog(
                         a.add_dropped(overruns);
                     }
                     for e in events {
+                        a.touch(&e, now);
                         if e.kind.is_sample() {
                             s.record(&e, now);
                         } else {

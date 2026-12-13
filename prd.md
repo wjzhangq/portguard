@@ -268,6 +268,15 @@ pgctl samples [PORT]
 - 仅在远程会话已建立（`welcome` 之后）时写入内存；断线期间不缓存。按 `(port, kind, ip, mac)` 聚合，每端口最多 `max_sources_per_port` 条，满时 LRU 淘汰。
 - 随每次 `stats_report` 批量上报，无服务端应答；发送中途失败时未发出的事件回灌后重试。
 
+### 4.4.3 端口监听时间与最近访问
+
+`ports_report` 与 `pgctl config get PORT` 的 JSON 输出为每个端口附带三个可选字段（见 [protocol.md](protocol.md) 7.1）：
+
+- `listen_since`：守护进程首次观察到该端口监听的时间。守护进程启动前已在监听的端口取启动后第一次轮询的时间；端口关闭后清除。
+- `last_access_at` / `last_access_ip`：最近一次被 NFLOG 记录的外部访问（monitor 采样、黑名单丢弃、白名单放行与未命中）的时间和源 IP。与远程会话无关，断线期间也更新；仅保存在内存中，重启后清空。
+- 限制：`allow` 端口被放行的流量不经过任何 log 规则，此类端口的最近访问只反映黑名单丢弃。访问日志规则受 `sample.access_rate` 限速，`access_rate: 0` 时只有 monitor 采样会更新该字段。
+- 某个端口的 `last_access_at` 变化后，客户端在下一次 `stats_report` 时补发 `ports_report`。
+
 ### 4.5 采样控制
 
 CLI 事件模型（仅 `monitor` 模式）：

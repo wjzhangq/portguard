@@ -2,6 +2,10 @@
 //! accept / miss) reported to the remote server (protocol.md 7.6).
 //! Events are recorded only while a remote session is live; drained on
 //! every stats tick. Data is lost on restart and while disconnected.
+//!
+//! Independently of the remote session, the latest access (time and source
+//! IP) per port is kept for `ports_report` (protocol.md 7.1); it is never
+//! drained.
 
 use chrono::{DateTime, Utc};
 use std::collections::{BTreeMap, HashMap};
@@ -36,6 +40,8 @@ pub struct AccessLog {
     /// New keys rejected / NFLOG overruns since the last drain.
     dropped: u64,
     ports: BTreeMap<u16, HashMap<Key, Agg>>,
+    /// Latest logged access per port (any kind, including monitor samples).
+    last: BTreeMap<u16, (DateTime<Utc>, Ipv4Addr)>,
 }
 
 /// Access kind of a log kind; `None` for monitor samples.
@@ -58,7 +64,31 @@ impl AccessLog {
             live: false,
             dropped: 0,
             ports: BTreeMap::new(),
+            last: BTreeMap::new(),
         }
+    }
+
+    /// Remember `e` as the latest access to its port. Applies to every log
+    /// kind and does not depend on the remote session; Docker-internal
+    /// sources are skipped.
+    pub fn touch(&mut self, e: &Event, now: DateTime<Utc>) {
+        if self.ignored_nets.iter().any(|n| n.contains(e.src)) {
+            return;
+        }
+        let v = self.last.entry(e.port).or_insert((now, e.src));
+        if now >= v.0 {
+            *v = (now, e.src);
+        }
+    }
+
+    /// Latest access (time, source IP) to `port`, if any was logged.
+    pub fn last_access(&self, port: u16) -> Option<(DateTime<Utc>, Ipv4Addr)> {
+        self.last.get(&port).copied()
+    }
+
+    /// Forget latest-access entries for ports not accepted by `keep`.
+    pub fn retain_last(&mut self, keep: impl Fn(u16) -> bool) {
+        self.last.retain(|p, _| keep(*p));
     }
 
     /// Start (or resume) recording for a connected session. Clears any
@@ -350,5 +380,36 @@ mod tests {
         };
         assert_eq!(r([1, 1, 1, 1]), 5);
         assert_eq!(r([1, 1, 1, 2]), 20);
+    }
+
+    #[test]
+    fn last_access_tracks_latest_regardless_of_session() {
+        // Not live: events are not aggregated, but the latest access is kept.
+        let mut log = AccessLog::new(100, 5);
+        log.ignored_nets = vec!["172.17.0.0/16".parse().unwrap()];
+        let later = t0() + chrono::Duration::seconds(5);
+        assert_eq!(log.last_access(80), None);
+        log.touch(&ev(80, [1, 1, 1, 1], None, LogKind::BlacklistDrop), t0());
+        log.touch(&ev(80, [2, 2, 2, 2], None, LogKind::Sample), later);
+        // Older events do not overwrite newer ones.
+        log.touch(&ev(80, [3, 3, 3, 3], None, LogKind::WhitelistMiss), t0());
+        // Docker-internal sources are ignored.
+        log.touch(
+            &ev(80, [172, 17, 0, 2], None, LogKind::BlacklistDrop),
+            later + chrono::Duration::seconds(1),
+        );
+        log.touch(&ev(22, [4, 4, 4, 4], None, LogKind::WhitelistAccept), t0());
+        assert_eq!(
+            log.last_access(80),
+            Some((later, Ipv4Addr::new(2, 2, 2, 2)))
+        );
+        // Draining access events keeps the latest access.
+        log.set_live(true);
+        log.clear();
+        let _ = log.take();
+        assert!(log.last_access(80).is_some());
+        log.retain_last(|p| p == 22);
+        assert_eq!(log.last_access(80), None);
+        assert_eq!(log.last_access(22), Some((t0(), Ipv4Addr::new(4, 4, 4, 4))));
     }
 }

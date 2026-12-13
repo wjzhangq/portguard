@@ -6,6 +6,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::io::Read;
+use std::net::Ipv4Addr;
 
 use crate::proto::{ErrorCode, Request, Response, SampleState, StatRow};
 use crate::types::{Mac, Mode, Net};
@@ -625,6 +626,15 @@ pub struct PortReportRow {
     pub blacklist: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sampling: Option<SampleState>,
+    /// When the daemon first saw the port listening; absent when closed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub listen_since: Option<DateTime<Utc>>,
+    /// Latest logged access (accepted or denied) since the daemon started.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_access_at: Option<DateTime<Utc>>,
+    /// Source IP of the latest logged access.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_access_ip: Option<Ipv4Addr>,
 }
 
 /// Stats report sent periodically.
@@ -916,5 +926,28 @@ mod tests {
         let result = CmdResult::from_response(resp, 10);
         assert!(!result.ok);
         assert_eq!(result.error.as_ref().unwrap().code, ErrorCode::NeedForce);
+    }
+
+    #[test]
+    fn port_report_row_optional_access_fields() {
+        let old = serde_json::json!({
+            "port": 80, "tcp": true, "udp": false, "open": true, "mode": "monitor",
+            "configured": false, "protected": false, "mac_only": false,
+            "whitelist": 0, "blacklist": 0
+        });
+        let mut row: PortReportRow = serde_json::from_value(old).unwrap();
+        assert!(row.listen_since.is_none() && row.last_access_at.is_none());
+        let v = serde_json::to_value(&row).unwrap();
+        assert!(v.get("listen_since").is_none(), "absent fields are omitted");
+        assert!(v.get("last_access_ip").is_none());
+
+        let t: DateTime<Utc> = "2026-12-09T08:00:00Z".parse().unwrap();
+        row.listen_since = Some(t);
+        row.last_access_at = Some(t);
+        row.last_access_ip = Some(Ipv4Addr::new(203, 0, 113, 7));
+        let v = serde_json::to_value(&row).unwrap();
+        assert_eq!(v["listen_since"], "2026-12-09T08:00:00Z");
+        assert_eq!(v["last_access_at"], "2026-12-09T08:00:00Z");
+        assert_eq!(v["last_access_ip"], "203.0.113.7");
     }
 }

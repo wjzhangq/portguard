@@ -303,10 +303,20 @@ struct Sess<B: Backend, S: Sys> {
     ssh_due: Option<Instant>,
     /// (port, proto, pid) set of the last `procs_report`.
     procs_last: Option<Vec<(u16, String, u32)>>,
+    /// (port, last_access_at) pairs of the last `ports_report`.
+    access_last: Vec<(u16, Option<chrono::DateTime<chrono::Utc>>)>,
     upgrade: Arc<super::upgrade::Upgrade>,
     allow_http: bool,
     /// Host of `server.url`; upgrade downloads must come from it.
     server_host: String,
+}
+
+/// (port, last_access_at) pairs of a report, for change detection.
+fn access_key(rep: &PortsReport) -> Vec<(u16, Option<chrono::DateTime<chrono::Utc>>)> {
+    rep.ports
+        .iter()
+        .map(|r| (r.port, r.last_access_at))
+        .collect()
 }
 
 /// MAC of the interface holding `ip`, lowercase with colons.
@@ -888,14 +898,37 @@ where
                         whitelist: i.whitelist.len(),
                         blacklist: i.blacklist.len(),
                         sampling: i.sampling,
+                        listen_since: i.listen_since,
+                        last_access_at: i.last_access_at,
+                        last_access_ip: i.last_access_ip,
                     })
                 })
                 .collect();
             PortsReport { revision, ports }
         })
         .await;
+        self.access_last = access_key(&rep);
         self.send(&Envelope::new("ports_report", rep)).await?;
         self.procs_report(false).await
+    }
+
+    /// Send a `ports_report` if any port's last access changed since the
+    /// last one, so `last_access_*` do not wait for the 300 s refresh.
+    async fn ports_report_if_accessed(&mut self) -> Result<()> {
+        let core = self.core.clone();
+        let key = blocking(move || {
+            let c = core.lock().unwrap();
+            let a = c.access.lock().unwrap();
+            c.managed()
+                .into_iter()
+                .map(|p| (p, a.last_access(p).map(|(t, _)| t)))
+                .collect::<Vec<_>>()
+        })
+        .await;
+        if key == self.access_last {
+            return Ok(());
+        }
+        self.ports_report().await
     }
 
     /// `procs_report` (protocol.md 7.4): sent when the (port, proto, pid)
@@ -1118,6 +1151,7 @@ where
                     self.stats_report().await?;
                     self.access_events().await?;
                     self.egress_events().await?;
+                    self.ports_report_if_accessed().await?;
                 }
                 _ = ports.tick() => self.ports_report().await?,
                 _ = procs.tick() => self.procs_report(true).await?,
@@ -1197,6 +1231,7 @@ async fn run<B, S>(
                     egress_sent,
                     ssh_due: None,
                     procs_last: None,
+                    access_last: Vec::new(),
                     upgrade: upgrade.clone(),
                     allow_http,
                     server_host: server_host.clone(),
