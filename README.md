@@ -223,6 +223,8 @@ pgctl stats [PORT]              # 流量统计
 pgctl samples [PORT]            # 采样数据
 pgctl whoami                    # 当前用户权限
 pgctl procs [PORT]              # 端口对应的进程（含 Docker 容器）
+pgctl proc-find NAME...           # 按名字查询进程
+
 ```
 
 ### 端口配置

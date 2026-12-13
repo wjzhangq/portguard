@@ -137,6 +137,9 @@ pub struct Hello {
     pub ssh_last_seq: u64,
     pub capabilities: Capabilities,
     pub protected_ports: Vec<u16>,
+    /// Every remote `cmd` this client accepts (protocol.md 3.1).
+    #[serde(default)]
+    pub commands: Vec<String>,
 }
 
 fn default_stats_interval() -> u64 {
@@ -477,7 +480,18 @@ const REMOTE_CMDS: &[&str] = &[
     "sample_rate",
     "procs",
     "egress",
+    "proc_find",
 ];
+
+/// Remote commands this client accepts, as listed in `hello.commands`:
+/// [`REMOTE_CMDS`] plus `upgrade` (handled outside [`decode_cmd`]).
+pub fn supported_commands() -> Vec<String> {
+    REMOTE_CMDS
+        .iter()
+        .chain(["upgrade"].iter())
+        .map(|s| s.to_string())
+        .collect()
+}
 
 /// Commands with `force` / `keep_established` flags that default to false.
 const FLAG_CMDS: &[(&str, &[&str])] = &[
@@ -702,8 +716,14 @@ mod tests {
                 ..Default::default()
             },
             protected_ports: vec![22],
+            commands: supported_commands(),
         };
         let v = serde_json::to_value(&h).unwrap();
+        assert!(v["commands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c == "proc_find"));
         assert_eq!(v["mac"], "00:16:3e:01:02:03");
         assert_eq!(v["arch"], "amd64");
         assert_eq!(v["ssh_last_seq"], 3);
@@ -817,6 +837,40 @@ mod tests {
         };
         let err = decode_cmd(&cmd).unwrap_err();
         assert_eq!(err.code, ErrorCode::UnknownCommand);
+    }
+
+    #[test]
+    fn supported_commands_list() {
+        let c = supported_commands();
+        for n in REMOTE_CMDS {
+            assert!(c.iter().any(|x| x == n), "{n}");
+        }
+        assert!(c.iter().any(|x| x == "upgrade"));
+        assert!(c.iter().any(|x| x == "proc_find"));
+        assert!(!c.iter().any(|x| x == "whoami" || x == "reload"));
+    }
+
+    #[test]
+    fn decode_cmd_proc_find() {
+        let cmd = CmdData {
+            cmd: "proc_find".to_string(),
+            revision: None,
+            operator: None,
+            args: serde_json::json!({"names": ["nginx", "sshd"]}),
+        };
+        let (req, _) = decode_cmd(&cmd).unwrap();
+        match req {
+            Request::ProcFind { names } => assert_eq!(names, vec!["nginx", "sshd"]),
+            _ => panic!("expected ProcFind"),
+        }
+        let cmd = CmdData {
+            args: Value::Null,
+            ..cmd
+        };
+        assert_eq!(
+            decode_cmd(&cmd).unwrap_err().code,
+            ErrorCode::InvalidArgument
+        );
     }
 
     #[test]

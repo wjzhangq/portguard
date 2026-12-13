@@ -28,6 +28,10 @@ pub trait Sys {
     fn docker_nets(&self) -> Vec<Net>;
     fn counters(&self) -> Result<BTreeMap<u16, ChainCounters>>;
     fn owners(&self, port: Option<u16>) -> Vec<crate::procfs::PortOwner>;
+    /// Find processes by name (comm or argv0 basename).
+    fn find_procs(&self, _names: &[String]) -> Vec<crate::proto::ProcFindResult> {
+        vec![]
+    }
 }
 
 /// The real system: /proc, ctnetlink, nftables counters.
@@ -54,6 +58,26 @@ impl Sys for RealSys {
     }
     fn owners(&self, port: Option<u16>) -> Vec<crate::procfs::PortOwner> {
         procfs::owners(port)
+    }
+    fn find_procs(&self, names: &[String]) -> Vec<crate::proto::ProcFindResult> {
+        crate::procfs::find_by_name(names, crate::proto::PROC_FIND_MAX_PROCS)
+            .into_iter()
+            .map(|(name, procs, truncated)| crate::proto::ProcFindResult {
+                name,
+                procs: procs
+                    .into_iter()
+                    .map(|fp| crate::proto::FoundProcRow {
+                        pid: fp.info.pid,
+                        ppid: fp.info.ppid,
+                        name: fp.info.comm,
+                        cmdline: fp.info.cmdline,
+                        container: fp.info.container,
+                        start_time: fp.start_time,
+                    })
+                    .collect(),
+                truncated,
+            })
+            .collect()
     }
     fn counters(&self) -> Result<BTreeMap<u16, ChainCounters>> {
         crate::backend::read_counters()
@@ -476,6 +500,40 @@ impl<B: Backend, S: Sys> Core<B, S> {
                     alerts,
                 });
                 Response::ok(Some(data), vec![])
+            }
+            Request::ProcFind { names } => {
+                // Validate names
+                if names.is_empty() {
+                    bail!("names must contain at least one entry");
+                }
+                if names.len() > crate::proto::PROC_FIND_MAX_NAMES {
+                    bail!(
+                        "names must not exceed {} entries",
+                        crate::proto::PROC_FIND_MAX_NAMES
+                    );
+                }
+                for n in &names {
+                    if n.is_empty() {
+                        bail!("name must be at least 1 byte");
+                    }
+                    if n.len() > crate::proto::PROC_FIND_MAX_NAME {
+                        bail!(
+                            "name must not exceed {} bytes",
+                            crate::proto::PROC_FIND_MAX_NAME
+                        );
+                    }
+                    if n.contains('/') || n.contains('\0') {
+                        bail!("name must not contain '/' or NUL");
+                    }
+                }
+                // Dedupe while preserving order
+                let mut seen = std::collections::HashSet::new();
+                let unique: Vec<String> = names
+                    .into_iter()
+                    .filter(|n| seen.insert(n.clone()))
+                    .collect();
+                let results = self.sys.find_procs(&unique);
+                Response::ok(Some(Data::ProcFind { results }), vec![])
             }
             Request::Reload => {
                 let mut m = self.reload()?;

@@ -61,6 +61,27 @@ impl Sys for FakeSys {
     fn docker_nets(&self) -> Vec<Net> {
         vec![]
     }
+    fn find_procs(&self, names: &[String]) -> Vec<portguard::proto::ProcFindResult> {
+        names
+            .iter()
+            .map(|n| portguard::proto::ProcFindResult {
+                name: n.clone(),
+                procs: if n == "sshd" {
+                    vec![portguard::proto::FoundProcRow {
+                        pid: 123,
+                        ppid: 1,
+                        name: "sshd".into(),
+                        cmdline: "/usr/sbin/sshd".into(),
+                        container: None,
+                        start_time: chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap(),
+                    }]
+                } else {
+                    vec![]
+                },
+                truncated: false,
+            })
+            .collect()
+    }
 }
 
 type Ws = WebSocketStream<TcpStream>;
@@ -181,6 +202,14 @@ async fn session_end_to_end() {
     assert_eq!(hello["data"]["revision"], 0);
     assert_eq!(hello["data"]["ssh_last_seq"], 0);
     assert_eq!(hello["data"]["capabilities"]["procs_report"], true);
+    assert!(hello["data"]["commands"].is_array(), "{hello}");
+    assert!(
+        hello["data"]["commands"]
+            .as_array()
+            .unwrap()
+            .contains(&"proc_find".into()),
+        "{hello}"
+    );
     assert!(hello["data"]["mac"].is_string(), "{hello}");
 
     // Pending: the client keeps the connection and sends nothing else.
@@ -367,5 +396,55 @@ async fn rejected_logs_and_reconnects_later() {
     // The long backoff (>= 1 s here, up to 300 s) means no immediate retry.
     let again = tokio::time::timeout(Duration::from_millis(400), listener.accept()).await;
     assert!(again.is_err(), "client reconnected immediately after 4011");
+    remote.stop("done").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn proc_find_without_sync() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let core = setup(dir.path(), listener.local_addr().unwrap());
+    let mut remote = Remote::new(core.clone(), dir.path().join("state"));
+    remote.sync_server().await;
+    let (tcp, _) = listener.accept().await.unwrap();
+    let mut ws = tokio_tungstenite::accept_hdr_async(tcp, no_auth)
+        .await
+        .unwrap();
+
+    let hello = next(&mut ws, "hello").await;
+    assert!(
+        hello["data"]["commands"]
+            .as_array()
+            .unwrap()
+            .contains(&"proc_find".into()),
+        "{hello}"
+    );
+
+    let hello_id = hello["id"].as_str().unwrap().to_string();
+    let welcome = json!({"type": "welcome", "id": "w-1", "reply_to": hello_id, "ts": chrono::Utc::now(),
+        "data": {"protocol": 1, "client_id": "c-1", "acked_seq": 0, "ssh_acked_seq": 0, "stats_interval_secs": 60}});
+    ws.send(Message::Text(welcome.to_string().into()))
+        .await
+        .unwrap();
+
+    // proc_find is a query: it works before the first sync.
+    let r = cmd(
+        &mut ws,
+        "proc_find",
+        None,
+        json!({"names": ["sshd", "nope"]}),
+    )
+    .await;
+    assert_eq!(r["ok"], true, "{r}");
+    let Some(results) = r["result"]["results"].as_array() else {
+        panic!("{:?}", r["result"]);
+    };
+    assert_eq!(r["result"]["type"], "proc_find", "{r}");
+    assert_eq!(results.len(), 2);
+    assert_eq!(results[0]["name"], "sshd");
+    assert_eq!(results[1]["procs"].as_array().unwrap().len(), 0);
+    assert_eq!(results[0]["procs"].as_array().unwrap().len(), 1);
+    assert_eq!(results[0]["procs"][0]["pid"], 123);
+    assert_eq!(results[0]["procs"][0]["start_time"], "2023-11-14T22:13:20Z");
     remote.stop("done").await;
 }

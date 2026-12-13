@@ -26,6 +26,8 @@ struct FakeSys {
     owners: Vec<PortOwner>,
     /// Port 80 stops listening while set.
     closed: std::cell::Cell<bool>,
+    /// Names passed to each `find_procs` call.
+    find_calls: RefCell<Vec<Vec<String>>>,
 }
 
 impl Sys for FakeSys {
@@ -66,6 +68,28 @@ impl Sys for FakeSys {
     }
     fn docker_nets(&self) -> Vec<Net> {
         self.docker_nets.clone()
+    }
+    fn find_procs(&self, names: &[String]) -> Vec<ProcFindResult> {
+        self.find_calls.borrow_mut().push(names.to_vec());
+        names
+            .iter()
+            .map(|n| ProcFindResult {
+                name: n.clone(),
+                procs: if n == "nginx" {
+                    vec![FoundProcRow {
+                        pid: 812,
+                        ppid: 1,
+                        name: "nginx".into(),
+                        cmdline: "nginx: master process".into(),
+                        container: None,
+                        start_time: chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap(),
+                    }]
+                } else {
+                    vec![]
+                },
+                truncated: false,
+            })
+            .collect()
     }
 }
 
@@ -445,4 +469,42 @@ fn procs_rows_and_filter() {
     // Nothing listening: empty result with a hint.
     let r = c.handle(&read, Request::Procs { port: Some(9999) });
     assert!(r.ok && r.messages[0].contains("userland-proxy"));
+}
+
+#[test]
+fn proc_find_validates_dedupes_and_keeps_order() {
+    let (_d, mut c) = setup(FakeSys::default());
+    let read = Caller {
+        level: Level::Read,
+        ..admin()
+    };
+    let find = |names: &[&str]| Request::ProcFind {
+        names: names.iter().map(|s| s.to_string()).collect(),
+    };
+    assert!(!find(&["nginx"]).is_admin());
+    let r = c.handle(&read, find(&["sshd", "nginx", "sshd"]));
+    let Some(Data::ProcFind { results }) = r.data else {
+        panic!("{r:?}")
+    };
+    let names: Vec<&str> = results.iter().map(|r| r.name.as_str()).collect();
+    assert_eq!(names, vec!["sshd", "nginx"]);
+    assert!(results[0].procs.is_empty());
+    assert_eq!(results[1].procs[0].pid, 812);
+    assert_eq!(c.sys.find_calls.borrow().len(), 1);
+
+    let too_many: Vec<String> = (0..=PROC_FIND_MAX_NAMES).map(|i| format!("p{i}")).collect();
+    let long = "x".repeat(PROC_FIND_MAX_NAME + 1);
+    for bad in [
+        Request::ProcFind { names: vec![] },
+        Request::ProcFind { names: too_many },
+        find(&[""]),
+        find(&[&long]),
+        find(&["usr/bin"]),
+        find(&["a\0b"]),
+    ] {
+        let r = c.handle(&read, bad);
+        assert!(!r.ok && r.error.is_some(), "{r:?}");
+    }
+    // Invalid requests never reach the system.
+    assert_eq!(c.sys.find_calls.borrow().len(), 1);
 }

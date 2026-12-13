@@ -40,6 +40,12 @@ enum Cmd {
         #[arg(long, default_value_t = 100)]
         limit: usize,
     },
+    /// Processes by name (PID, start time, container)
+    ProcFind {
+        /// Exact process names (comm or argv0 basename)
+        #[arg(required = true)]
+        names: Vec<String>,
+    },
     /// Port configuration
     #[command(subcommand)]
     Config(ConfigCmd),
@@ -214,6 +220,7 @@ fn request(cmd: Cmd) -> Result<Request> {
         Cmd::Whoami => Request::Whoami,
         Cmd::Procs { port } => Request::Procs { port },
         Cmd::Egress { limit } => Request::Egress { limit: Some(limit) },
+        Cmd::ProcFind { names } => Request::ProcFind { names },
         Cmd::Reload => Request::Reload,
         Cmd::Config(ConfigCmd::Get { port }) => Request::ConfigGet { port },
         Cmd::Config(ConfigCmd::SetMode {
@@ -529,6 +536,31 @@ fn print(data: Data) {
                 .collect();
             table(
                 &["SEQ", "TIME", "KIND", "DESTINATION", "DETAIL", "PROCESS"],
+                rows,
+            );
+        }
+        Data::ProcFind { results } => {
+            let mut rows = vec![];
+            for r in results {
+                if r.procs.is_empty() {
+                    rows.push(vec![r.name.clone(), "-".into()]);
+                }
+                for p in r.procs {
+                    rows.push(vec![
+                        r.name.clone(),
+                        p.pid.to_string(),
+                        p.ppid.to_string(),
+                        time(p.start_time),
+                        p.container.unwrap_or_else(|| "-".into()),
+                        p.cmdline,
+                    ]);
+                }
+                if r.truncated {
+                    rows.push(vec![r.name, "(truncated)".into()]);
+                }
+            }
+            table(
+                &["NAME", "PID", "PPID", "START_TIME", "CONTAINER", "CMDLINE"],
                 rows,
             );
         }

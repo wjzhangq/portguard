@@ -187,7 +187,8 @@ server:
       "access_events": true,
       "egress_events": true
     },
-    "protected_ports": [22]
+    "protected_ports": [22],
+    "commands": ["list","stats","samples","config_get","set_mode","set_mac_only","list_add","list_rm","list_ls","procs","egress","proc_find","upgrade"]
   }
 }
 ```
@@ -211,6 +212,7 @@ server:
 | `capabilities.access_events` | 是否开启访问事件上报，见 7.6 节；需要 NFLOG 采样可用、`sample.access_rate > 0` 且配置了远程服务器 |
 | `capabilities.egress_events` | 是否上报对外异常告警，见 7.7 节；需要本地配置 `egress.enabled: true` 且 conntrack 事件订阅成功 |
 | `protected_ports`       | 本地配置的受保护端口，只读                                   |
+| `commands`              | 客户端接受的全部远程 `cmd` 名（见第 8 节），不含仅本地可用的 `whoami`、`reload`。`upgrade` 一直列出，能否真正升级仍看 `capabilities.upgrade`。每次连接都发送，服务端以最新一次 `hello` 为准。缺少该字段视为旧客户端，按基线集合处理：`list`、`stats`、`samples`、`config_get`、`list_ls`、`procs`、`egress`、`set_mode`、`set_mac_only`、`list_add`、`list_rm`、`sample_enable`、`sample_disable`、`sample_rate`、`sample_clear`、`upgrade` |
 | `agent_version`         | 必填。版本号本身，例如 `0.3.0`。与 `portguard --version` 打印的 `portguard 0.3.0` 里的版本号相同，不要带 `portguard ` 前缀 |
 | `arch`                  | 必填。编译目标，只能是 `amd64` 或 `arm64`。`x86_64-unknown-linux-musl` 报 `amd64`，`aarch64-unknown-linux-musl` 报 `arm64`。不要报 `uname -m` 的 `x86_64` 或 `aarch64`。缺字段、空字符串或其他取值时，服务端把该客户端视为不支持远程升级 |
 | `capabilities.upgrade`  | 能否替换自身二进制，见 8.6 节。只有同时满足「由 systemd 启动」（进程环境里有 `INVOCATION_ID`）和「可执行文件所在目录可写」时才为 `true`。为 `false` 时必须带 `upgrade_unavailable`，内容是原因，例如 `not running under systemd` 或 `executable directory is not writable`。服务端只在该项为 `true` 且 `arch` 为 `amd64` 或 `arm64` 时提供升级 |
@@ -912,6 +914,7 @@ pgctl 的修改类命令和 `pgctl reload` 执行成功后，立即在本地生�
 - `operator` 是服务端操作人，写入客户端审计日志，调用方记为 `remote:<operator>`。
 - `cmd_result.data` 对应 pgctl 的 `Response`：`ok`、`error`、`messages`，查询结果放在 `result` 中，结构同 `proto.rs` 的 `Data`。
 - `revision` 是执行后客户端的当前修订号。
+- **指令过滤：** 服务端只下发 `hello.commands` 中列出的指令。旧客户端缺少该字段时，按基线集合处理（`list`、`stats`、`samples`、`config_get`、`list_ls`、`procs`、`egress`、`set_mode`、`set_mac_only`、`list_add`、`list_rm`、`sample_enable`、`sample_disable`、`sample_rate`、`sample_clear`、`upgrade`）。
 - **尽快执行与回传：** 收到修改类 `cmd` 后，客户端先校验并提交到内核与配置文件，再立即发送并 flush `cmd_result`（不缓冲等待后续上报）。成功且针对单一端口时，`result` 带上变更后的端口快照（`type: "port"`，同 `config_get`），便于服务端在 UI 中立刻展示生效结果。随后再发送 `ports_report` 和 `stats_report` 刷新全局视图；这两份上报失败不影响已返回的 `cmd_result`。
 - 客户端 30 秒内未返回 `cmd_result` 时，服务端可认为该指令结果未知，下发 `sync` 对齐状态。`upgrade` 的这 30 秒只覆盖接受或拒绝；下载和替换的结果走 `event`，不占用这 30 秒。
 
@@ -928,6 +931,7 @@ pgctl 的修改类命令和 `pgctl reload` 执行成功后，立即在本地生�
 | `list_ls`    | `port`、`kind`                        | `rules`，行结构同 `RuleRow`，`index` 从 1 开始 |
 | `procs`      | `port?`                               | `procs`，行结构同 `ProcRow`，见 8.5 节         |
 | `egress`     | `limit?`                              | `egress`，结构同 `EgressInfo`，见 7.7 节       |
+| `proc_find`  | `names: [string]`                     | `proc_find`，见 8.7 节                         |
 
 ### 8.3 修改类指令
 
@@ -1226,6 +1230,69 @@ pgctl 的修改类命令和 `pgctl reload` 执行成功后，立即在本地生�
 | `cmd_result` 拒绝，或 30 秒内没有 `cmd_result` | 失败。30 秒内无应答视为客户端没有执行这条指令 |
 | 已接受后超过下载和确认时限仍无终态事件 | 结果未知，保留最后一次 `stage` |
 
+### 8.7 按名字查询进程
+
+服务端按进程名查询客户端上正在运行的进程，得到 PID 和启动时间（用于判断进程是否在运行、是否重启过）。这是只读查询，不需要 `revision`，未同步时也可用。一次请求可以带多个名字。本地对应 `pgctl proc-find NAME...`（read 权限）。
+
+**请求**
+
+```json
+{ "cmd": "proc_find", "args": { "names": ["nginx", "sshd", "systemd-journald"] } }
+```
+
+| 参数    | 说明 |
+| ------- | ---- |
+| `names` | 必填。1~64 个名字；每个名字 1~64 字节，不能含 `/` 或 NUL。违反时返回 `invalid_argument` |
+
+**结果**
+
+```json
+{
+  "ok": true,
+  "messages": [],
+  "result": {
+    "type": "proc_find",
+    "results": [
+      {
+        "name": "nginx",
+        "truncated": false,
+        "procs": [
+          {
+            "pid": 812,
+            "ppid": 1,
+            "name": "nginx",
+            "cmdline": "nginx: master process /usr/sbin/nginx",
+            "container": null,
+            "start_time": "2026-12-01T03:12:45.31Z"
+          }
+        ]
+      },
+      { "name": "sshd", "truncated": false, "procs": [] },
+      { "name": "systemd-journald", "truncated": false, "procs": [ ... ] }
+    ]
+  }
+}
+```
+
+| 字段         | 说明 |
+| ------------ | ---- |
+| `name`       | 请求中的名字 |
+| `truncated`  | 匹配的进程超过 256 个时为 `true`，只返回 PID 最小的 256 个 |
+| `procs[].pid` / `ppid` | 进程 ID 与父进程 ID |
+| `procs[].name` | `/proc/<pid>/stat` 中的 `comm`（内核截断到 15 字节） |
+| `procs[].cmdline` | 完整命令行，参数以空格连接；内核线程为空字符串 |
+| `procs[].container` | 容器短 ID（来自 cgroup），不在容器中为 `null` |
+| `procs[].start_time` | 进程启动时间，RFC 3339 UTC |
+
+**规则**
+
+- 精确匹配、区分大小写。`comm` 等于名字，或 `cmdline` 第一个参数（argv0）的 basename 等于名字，即算命中。后者用于超过 15 字节的名字。
+- 只扫进程，不扫线程。
+- `results` 的顺序与请求的 `names` 一致，重复的名字去重。找不到的名字返回空 `procs`，不算错误。
+- 每个名字内按 `pid` 升序。
+- `start_time` = `/proc/stat` 的 `btime` + `/proc/<pid>/stat` 第 22 字段 `starttime`（单位 clock tick）/ `sysconf(_SC_CLK_TCK)`。`(pid, start_time)` 唯一标识一个进程实例，PID 被复用时可以区分。
+- 进程可能在扫描期间退出，客户端跳过已退出的进程，不报错。
+
 ## 9. 安全约定
 
 - MAC 地址可以被伪造，管理员审批是唯一的访问控制。管理员批准前应核对 `hostname`、`client_ip`、`machine_id` 与预期一致。
@@ -1249,7 +1316,8 @@ pgctl 的修改类命令和 `pgctl reload` 执行成功后，立即在本地生�
 
 ```
 C→S  hello        {protocol:1, mac:"00:16:3e:01:02:03", hostname:"web-01",
-                   client_ip:"10.0.0.5", revision:41, last_seq:125, ssh_last_seq:2040, ...}
+                   client_ip:"10.0.0.5", revision:41, last_seq:125, ssh_last_seq:2040,
+                   commands:["list", ..., "proc_find", "upgrade"], ...}
 S→C  pending      {client_id:"agt_7Hk2", status:"pending"}
      …… 只收发心跳；管理员在后台核对并批准 ……
 S→C  welcome      {client_id:"agt_7Hk2", acked_seq:125, ssh_acked_seq:2040, stats_interval_secs:60}

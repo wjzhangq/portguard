@@ -353,6 +353,8 @@ pgctl whoami                    # 当前用户的权限级别
 
 ```bash
 pgctl procs [PORT]              # 监听端口对应的进程，含 Docker 容器内的进程
+pgctl proc-find NAME...           # 按名字查询进程
+
 
 # 输出示例：
 # PORT  PROTO  PID   PPID  CONTAINER     NAME          CMDLINE

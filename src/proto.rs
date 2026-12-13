@@ -11,6 +11,11 @@ use crate::types::{Mac, Mode, Net};
 /// Max request size accepted by the daemon.
 pub const MAX_REQUEST: usize = 16 * 1024;
 
+/// `proc_find` limits: names per request, bytes per name, procs per name.
+pub const PROC_FIND_MAX_NAMES: usize = 64;
+pub const PROC_FIND_MAX_NAME: usize = 64;
+pub const PROC_FIND_MAX_PROCS: usize = 256;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ListKind {
@@ -107,6 +112,10 @@ pub enum Request {
         #[serde(default)]
         limit: Option<usize>,
     },
+    /// Find processes by name (comm or argv0 basename).
+    ProcFind {
+        names: Vec<String>,
+    },
 }
 
 impl Request {
@@ -122,6 +131,7 @@ impl Request {
                 | Request::ListLs { .. }
                 | Request::Procs { .. }
                 | Request::Egress { .. }
+                | Request::ProcFind { .. }
         )
     }
 
@@ -142,7 +152,11 @@ impl Request {
             | Request::Stats { port }
             | Request::Samples { port }
             | Request::Procs { port } => *port,
-            Request::List | Request::Whoami | Request::Reload | Request::Egress { .. } => None,
+            Request::List
+            | Request::Whoami
+            | Request::Reload
+            | Request::Egress { .. }
+            | Request::ProcFind { .. } => None,
         }
     }
 }
@@ -249,6 +263,29 @@ pub enum Data {
         procs: Vec<ProcRow>,
     },
     Egress(EgressInfo),
+    ProcFind {
+        results: Vec<ProcFindResult>,
+    },
+}
+
+/// Processes matching one `proc_find` name.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProcFindResult {
+    pub name: String,
+    /// Sorted by pid, at most `PROC_FIND_MAX_PROCS`.
+    pub procs: Vec<FoundProcRow>,
+    /// More processes matched than were returned.
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FoundProcRow {
+    pub pid: u32,
+    pub ppid: u32,
+    pub name: String,
+    pub cmdline: String,
+    pub container: Option<String>,
+    pub start_time: DateTime<Utc>,
 }
 
 /// Egress alert log snapshot (`pgctl egress`).

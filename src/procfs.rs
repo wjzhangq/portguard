@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::net::Ipv4Addr;
 
+use chrono::{DateTime, Utc};
 use ipnet::Ipv4Net;
 
 use crate::types::{Mac, Net};
@@ -536,6 +537,106 @@ pub fn owners(port: Option<u16>) -> Vec<PortOwner> {
     out
 }
 
+/// Start time in clock ticks since boot: field 22 of /proc/<pid>/stat,
+/// which is the 20th field after the last ')'.
+pub fn parse_stat_start(text: &str) -> Option<u64> {
+    let r = text.rfind(')')?;
+    text[r + 1..].split_whitespace().nth(19)?.parse().ok()
+}
+
+/// Boot time (seconds since the epoch) from the `btime` line of /proc/stat.
+pub fn parse_btime(text: &str) -> Option<i64> {
+    text.lines()
+        .find_map(|l| l.strip_prefix("btime "))
+        .and_then(|v| v.trim().parse().ok())
+}
+
+/// Process start time from boot time, start ticks and clock ticks per second.
+pub fn start_time(ticks: u64, btime: i64, hz: u64) -> DateTime<Utc> {
+    let hz = hz.max(1);
+    let secs = btime.saturating_add((ticks / hz) as i64);
+    let nanos = ((ticks % hz) * 1_000_000_000 / hz) as u32;
+    DateTime::from_timestamp(secs, nanos).unwrap_or_default()
+}
+
+/// Basename of argv0 from a raw NUL-separated /proc/<pid>/cmdline.
+/// Empty for kernel threads.
+pub fn argv0_base(raw: &[u8]) -> &str {
+    let argv0 = raw.split(|&b| b == 0).next().unwrap_or_default();
+    let base = argv0.rsplit(|&b| b == b'/').next().unwrap_or_default();
+    std::str::from_utf8(base).unwrap_or_default()
+}
+
+/// A process found by name, with its start time.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FoundProc {
+    pub info: ProcInfo,
+    pub start_time: DateTime<Utc>,
+}
+
+/// Processes whose comm or argv0 basename equals one of `names` (exact,
+/// case-sensitive). One entry per name in input order, with procs sorted by
+/// pid, at most `max` each; the bool is true when more were found.
+pub fn find_by_name(names: &[String], max: usize) -> Vec<(String, Vec<FoundProc>, bool)> {
+    let mut hits: Vec<Vec<FoundProc>> = vec![Vec::new(); names.len()];
+    let btime = fs::read_to_string("/proc/stat")
+        .ok()
+        .and_then(|t| parse_btime(&t))
+        .unwrap_or(0);
+    // SAFETY: sysconf has no preconditions.
+    let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
+    let hz = if hz > 0 { hz as u64 } else { 100 };
+    let mut pids: Vec<u32> = fs::read_dir("/proc")
+        .map(|d| {
+            d.flatten()
+                .filter_map(|e| e.file_name().to_str().and_then(|n| n.parse().ok()))
+                .collect()
+        })
+        .unwrap_or_default();
+    pids.sort_unstable();
+    for pid in pids {
+        let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) else {
+            continue; // exited meanwhile
+        };
+        let (Some((comm, ppid)), Some(ticks)) = (parse_stat(&stat), parse_stat_start(&stat)) else {
+            continue;
+        };
+        let raw = fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+        let base = argv0_base(&raw);
+        let idx: Vec<usize> = (0..names.len())
+            .filter(|&i| names[i] == comm || (!base.is_empty() && names[i] == base))
+            .collect();
+        if idx.is_empty() {
+            continue;
+        }
+        let container = fs::read_to_string(format!("/proc/{pid}/cgroup"))
+            .ok()
+            .and_then(|t| parse_cgroup_container(&t));
+        let found = FoundProc {
+            info: ProcInfo {
+                pid,
+                ppid,
+                comm,
+                cmdline: parse_cmdline(&raw),
+                container,
+            },
+            start_time: start_time(ticks, btime, hz),
+        };
+        for i in idx {
+            hits[i].push(found.clone());
+        }
+    }
+    names
+        .iter()
+        .zip(hits)
+        .map(|(n, mut v)| {
+            let truncated = v.len() > max;
+            v.truncate(max);
+            (n.clone(), v, truncated)
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -721,6 +822,49 @@ docker0\tbad\t00000000\t0001\t0\t0\t0\t0000FFFF\t0\t0\t0\n";
         assert_eq!(parse_socket_link("socket:[12345]"), Some(12345));
         assert_eq!(parse_socket_link("socket:[67890]"), Some(67890));
         assert_eq!(parse_socket_link("/proc/123/fd/0"), None);
+    }
+
+    #[test]
+    fn stat_start_with_odd_comm() {
+        let stat = "1234 (my app) [x]) S 567 1 1 0 -1 4194304 12345 0 0 0 0 0 0 0 20 0 1 0 12345678 0 0 0 0 0 0 0 0 0\n";
+        assert_eq!(parse_stat_start(stat), Some(12345678));
+        assert_eq!(parse_stat_start("1 (x) S 0 1"), None);
+    }
+
+    #[test]
+    fn btime_from_proc_stat() {
+        let text = "cpu  1 2 3 4\nctxt 999\nbtime 1764556800\nprocesses 42\n";
+        assert_eq!(parse_btime(text), Some(1764556800));
+        assert_eq!(parse_btime("cpu 1 2 3\n"), None);
+    }
+
+    #[test]
+    fn start_time_from_ticks() {
+        let t = start_time(12345, 1_764_556_800, 100);
+        assert_eq!(t.timestamp(), 1_764_556_923);
+        assert_eq!(t.timestamp_subsec_millis(), 450);
+    }
+
+    #[test]
+    fn argv0_basename() {
+        assert_eq!(argv0_base(b"/usr/sbin/nginx\0-g\0daemon off;\0"), "nginx");
+        assert_eq!(argv0_base(b"java\0-jar\0app.jar\0"), "java");
+        assert_eq!(argv0_base(b""), "");
+    }
+
+    #[test]
+    fn find_by_name_finds_current_process() {
+        let comm = fs::read_to_string("/proc/self/comm").unwrap();
+        let names = vec![comm.trim().to_string(), "no-such-proc-xyz".to_string()];
+        let res = find_by_name(&names, 256);
+        assert_eq!(res.len(), 2);
+        let me = res[0]
+            .1
+            .iter()
+            .find(|p| p.info.pid == std::process::id())
+            .expect("own pid not found");
+        assert!(me.start_time <= Utc::now());
+        assert!(res[1].1.is_empty() && !res[1].2);
     }
 }
 

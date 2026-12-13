@@ -411,6 +411,7 @@ where
                     upgrade_unavailable: up_why,
                 },
                 protected_ports: c.state.config.protected_ports.to_vec(),
+                commands: msg::supported_commands(),
             }
         })
         .await;
