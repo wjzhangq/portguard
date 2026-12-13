@@ -304,18 +304,23 @@ struct Sess<B: Backend, S: Sys> {
     /// (port, proto, pid) set of the last `procs_report`.
     procs_last: Option<Vec<(u16, String, u32)>>,
     /// (port, last_access_at) pairs of the last `ports_report`.
-    access_last: Vec<(u16, Option<chrono::DateTime<chrono::Utc>>)>,
+    access_last: AccessKey,
     upgrade: Arc<super::upgrade::Upgrade>,
     allow_http: bool,
     /// Host of `server.url`; upgrade downloads must come from it.
     server_host: String,
 }
 
-/// (port, last_access_at) pairs of a report, for change detection.
-fn access_key(rep: &PortsReport) -> Vec<(u16, Option<chrono::DateTime<chrono::Utc>>)> {
+/// Per-port last access (time, source) of a report, for change detection.
+type AccessKey = Vec<(
+    u16,
+    Option<(chrono::DateTime<chrono::Utc>, std::net::Ipv4Addr)>,
+)>;
+
+fn access_key(rep: &PortsReport) -> AccessKey {
     rep.ports
         .iter()
-        .map(|r| (r.port, r.last_access_at))
+        .map(|r| (r.port, r.last_access_at.zip(r.last_access_ip)))
         .collect()
 }
 
@@ -847,7 +852,7 @@ where
             .await?;
         if changed {
             self.ports_report().await?;
-            let _ = self.stats_report().await;
+            self.stats_report().await?;
         }
         Ok(())
     }
@@ -921,8 +926,8 @@ where
             let a = c.access.lock().unwrap();
             c.managed()
                 .into_iter()
-                .map(|p| (p, a.last_access(p).map(|(t, _)| t)))
-                .collect::<Vec<_>>()
+                .map(|p| (p, a.last_access(p)))
+                .collect::<AccessKey>()
         })
         .await;
         if key == self.access_last {
