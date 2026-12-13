@@ -76,6 +76,7 @@ server:
 | C → S | `ssh_events`   | `ssh_ack`     | SSH 登录事件批量上报，见 7.5 节       |
 | S → C | `ssh_ack`      | 否            | 服务端确认已记录 SSH 事件             |
 | C → S | `access_events`| 否            | 访问事件批量上报，见 7.6 节           |
+| C → S | `egress_events`| 否            | 对外异常告警批量上报，见 7.7 节       |
 | 双向  | `error`        | 否            | 协议级错误，通常随后关闭连接          |
 
 远程升级不是单独的消息类型。服务端用 `cmd`（`cmd` 为 `upgrade`）下发，客户端用 `cmd_result` 立即接受或拒绝，之后用 `event` 报告进度和终态，见 8.6 节。
@@ -183,7 +184,8 @@ server:
       "procs_report": true,
       "ssh_audit": true,
       "upgrade": true,
-      "access_events": true
+      "access_events": true,
+      "egress_events": true
     },
     "protected_ports": [22]
   }
@@ -207,6 +209,7 @@ server:
 | `ssh_last_seq`          | 本地 SSH 事件日志中最大的序号；没有过事件为 `0`，见 7.5 节   |
 | `capabilities.ssh_audit` | 能否采集 SSH 登录事件；不能时附带 `ssh_audit_unavailable` 字符串说明原因 |
 | `capabilities.access_events` | 是否开启访问事件上报，见 7.6 节；需要 NFLOG 采样可用、`sample.access_rate > 0` 且配置了远程服务器 |
+| `capabilities.egress_events` | 是否上报对外异常告警，见 7.7 节；需要本地配置 `egress.enabled: true` 且 conntrack 事件订阅成功 |
 | `protected_ports`       | 本地配置的受保护端口，只读                                   |
 | `agent_version`         | 必填。版本号本身，例如 `0.3.0`。与 `portguard --version` 打印的 `portguard 0.3.0` 里的版本号相同，不要带 `portguard ` 前缀 |
 | `arch`                  | 必填。编译目标，只能是 `amd64` 或 `arm64`。`x86_64-unknown-linux-musl` 报 `amd64`，`aarch64-unknown-linux-musl` 报 `arm64`。不要报 `uname -m` 的 `x86_64` 或 `aarch64`。缺字段、空字符串或其他取值时，服务端把该客户端视为不支持远程升级 |
@@ -769,7 +772,78 @@ pgctl 的修改类命令和 `pgctl reload` 执行成功后，立即在本地生�
 - 网关 MAC（检测到的和配置的）上报时省略 `mac`。来源属于检测到的 Docker 桥接子网时不记录。
 - `sample.access_rate` 为 `0` 时关闭访问事件（与 `sample.rate` 的 `0` = 不限速含义不同）。可通过本地配置或 `sync` 的 `policy.sample.access_rate` 修改。
 
+### 7.7 对外异常告警
+
+客户端检测本机发起的对外连接中的两类异常，只告警，不阻断出站流量，也不改动 nftables 规则：
+
+- **SSH 爆破**（`ssh_brute_force`）：短时间内反复连接同一外部 IP 的 22 端口。客户端订阅 conntrack 新连接事件，按目的 IP 维护滑动窗口，窗口内新连接数达到阈值即告警；同一目的 IP 告警后进入冷却期（等于窗口长度），期间不重复告警。
+- **长连接**（`long_conn`）：到外部 IP 的 TCP 连接持续超过阈值。客户端每 60 秒 dump 一次 conntrack 表，按五元组记录首次看到的时间，持续超过阈值且仍为 ESTABLISHED 的连接告警一次。
+
+“对外连接”指源地址为本机 IP、目的地址不是本机 IP 且不在白名单中的连接。默认白名单为 10.0.0.0/8、172.16.0.0/12、192.168.0.0/16、100.64.0.0/10、169.254.0.0/16、127.0.0.0/8，加上本地配置的 `egress.allow`。
+
+消息格式：
+
+```json
+{
+  "type": "egress_events",
+  "id": "ee-1",
+  "ts": "2026-12-09T08:00:00Z",
+  "data": {
+    "dropped": 0,
+    "events": [
+      {
+        "seq": 41,
+        "kind": "ssh_brute_force",
+        "dst": "203.0.113.5",
+        "dport": 22,
+        "count": 5,
+        "ts": "2026-12-09T07:59:58Z"
+      },
+      {
+        "seq": 42,
+        "kind": "long_conn",
+        "dst": "198.51.100.10",
+        "dport": 443,
+        "duration": 3630,
+        "ts": "2026-12-09T08:00:10Z"
+      }
+    ]
+  }
+}
+```
+
+| 字段       | 说明 |
+| ---------- | ---- |
+| `dropped`  | 还没发出就被挤出本地告警日志的告警数。分块时只有第一块带实际值，后续块为 `0` |
+| `events`   | 告警数组，按 `seq` 升序 |
+| `seq`      | 告警序号，从 1 开始递增；守护进程重启后重新从 1 开始 |
+| `kind`     | `ssh_brute_force` / `long_conn` |
+| `dst`      | 目的 IPv4 地址 |
+| `dport`    | 目的端口。`ssh_brute_force` 固定为 `22`，`long_conn` 为连接的实际端口 |
+| `count`    | 仅 `ssh_brute_force`：告警时窗口内到该目的 IP 的新连接数 |
+| `duration` | 仅 `long_conn`：告警时连接已持续的秒数 |
+| `ts`       | 告警时间（UTC，ISO 8601） |
+
+说明：
+
+- 告警在每次 `stats_report` 时发送，与 `access_events` 相同，**不等待服务端应答**。
+- 每条消息最多 1000 条告警，超出时分多条消息发送；只有第一条带实际的 `dropped`，后续为 `0`。没有新告警且 `dropped` 为 `0` 时不发送。
+- 客户端记录已发出的最大 `seq`，同一进程内不会重发，断线重连后也不会。断线期间产生的告警在重连后补发；某条消息发送失败时，未发出的告警随下次 `stats_report` 再发。
+- 告警只保存在内存中，最多 1000 条，超出时淘汰最旧的。告警不落盘，守护进程重启后丢失；长连接的计时也从头开始。
+- 检测器最多跟踪 10000 个目的 IP（SSH 爆破）和 10000 条连接（长连接）。
+- 阈值在本地配置中设置，默认值：`egress.ssh_window` 60 秒、`egress.ssh_threshold` 5 次、`egress.long_conn` 1 小时。`egress.enabled: false` 时关闭检测并清空跟踪状态。
+- 服务端也可以用 `egress` 指令即时查询最近的告警（见 8.2 节），返回 `EgressInfo`：
+
+| 字段          | 说明 |
+| ------------- | ---- |
+| `enabled`     | 本地配置是否开启对外异常检测 |
+| `total`       | 守护进程启动以来产生的告警总数 |
+| `dropped`     | 因本地告警日志已满而淘汰的告警数 |
+| `unavailable` | 可选。conntrack 事件订阅失败的原因；此时 SSH 爆破检测不可用，长连接检测不受影响 |
+| `alerts`      | 最近的告警，从旧到新，元素结构同上文 `events`。返回最新的 `limit` 条，默认 100 |
+
 ## 8. 服务端指令
+
 
 ### 8.1 `cmd` 与 `cmd_result`
 
@@ -839,6 +913,7 @@ pgctl 的修改类命令和 `pgctl reload` 执行成功后，立即在本地生�
 | `config_get` | `port`                                | `port`，结构同 `PortInfo`，含完整黑白名单      |
 | `list_ls`    | `port`、`kind`                        | `rules`，行结构同 `RuleRow`，`index` 从 1 开始 |
 | `procs`      | `port?`                               | `procs`，行结构同 `ProcRow`，见 8.5 节         |
+| `egress`     | `limit?`                              | `egress`，结构同 `EgressInfo`，见 7.7 节       |
 
 ### 8.3 修改类指令
 
@@ -1146,6 +1221,8 @@ pgctl 的修改类命令和 `pgctl reload` 执行成功后，立即在本地生�
 - 管理员撤销批准或删除客户端后，服务端应立即以 `4004` 关闭该 MAC 的在线连接。
 - 服务端校验 `ssh_events` 的字段：`user` 最长 64 字节，`key_fingerprint` 最长 128 字节，IP 和端口格式合法，每批最多 500 条；不合法的事件丢弃并记录日志，其余照常保存和确认。
 - 服务端同样校验 `access_events` 中的 IP/MAC 格式、端口范围和 `kind` 取值。非法事件丢弃，其余照常保存。
+- 服务端校验 `egress_events` 中 `dst` 的 IPv4 格式、`dport` 范围和 `kind` 取值。非法事件丢弃，其余照常保存。
+- 对外异常告警（`egress_events`）会把本机连接的外部目的地址上报至服务端，管理员应同样关注其隐私影响和保留策略。
 - 远程指令不能绕过本地安全约束：`protected_ports` 只能在本地修改，受保护端口不能设为 `deny`；网关 MAC 永远不能加入名单。策略指令里的 `force` 只能跳过 pgctl 中同样可以用 `--force` 跳过的确认。升级指令里的 `force` 只允许重新安装同一版本，不能跳过架构检查，也不能让不支持升级的进程执行升级。
 - 客户端校验服务端消息中的所有字段（端口范围、IP/MAC 格式、名单类型、字符串长度）。`comment` 最长 256 字节，单个端口的名单最多 10000 条，超出时返回 `invalid_argument`。
 - 所有远程修改与 pgctl 修改一样写入客户端审计日志，记录 `operator`、`cmd`、`revision` 和修改前后的名单。服务端记录收到的每条 `op`，包括被拒绝的。

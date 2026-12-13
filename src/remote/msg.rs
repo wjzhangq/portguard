@@ -109,6 +109,8 @@ pub struct Capabilities {
     #[serde(default)]
     pub access_events: bool,
     #[serde(default)]
+    pub egress_events: bool,
+    #[serde(default)]
     pub upgrade: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub upgrade_unavailable: Option<String>,
@@ -233,6 +235,22 @@ pub struct AccessEvents {
 
 /// Max events in one `access_events` message.
 pub const MAX_ACCESS_EVENTS: usize = 1000;
+
+/// One outbound anomaly alert on the wire: `{seq, kind, dst, dport,
+/// count | duration, ts}`.
+pub type EgressEvent = crate::egress::Alert;
+
+/// `egress_events`: alerts with `seq` above the last one sent in this
+/// session. `dropped` counts alerts that fell out of the ring buffer
+/// before they could be sent.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EgressEvents {
+    pub dropped: u64,
+    pub events: Vec<EgressEvent>,
+}
+
+/// Max events in one `egress_events` message.
+pub const MAX_EGRESS_EVENTS: usize = 1000;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SshAck {
@@ -457,6 +475,7 @@ const REMOTE_CMDS: &[&str] = &[
     "sample_clear",
     "sample_rate",
     "procs",
+    "egress",
 ];
 
 /// Commands with `force` / `keep_established` flags that default to false.

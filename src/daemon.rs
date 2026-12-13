@@ -18,6 +18,8 @@ use crate::access::AccessLog;
 use crate::auth;
 use crate::backend::{Backend, NftBackend};
 use crate::config;
+use crate::conntrack;
+use crate::egress::Detector;
 use crate::nflog;
 use crate::ops::{Caller, Core, RealSys};
 use crate::plan::DEFAULT_NFLOG_GROUP;
@@ -35,6 +37,8 @@ const MAX_CONNS: usize = 64;
 const NFLOG_GROUPS: u16 = 100;
 const MAX_CONNS_PER_UID: usize = 4;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+/// Ticks (2 s each) between conntrack dumps for long-connection detection: 60 s.
+const EGRESS_SCAN_TICKS: u32 = 30;
 
 pub(crate) type Shared = Arc<Mutex<Core<NftBackend, RealSys>>>;
 /// Overrides the remote state directory (default /var/lib/portguard).
@@ -107,11 +111,24 @@ async fn serve(path: PathBuf, upgrade: Arc<upgrade::Upgrade>) -> Result<i32> {
     let socket = PathBuf::from(&state.config.socket);
     let mut c = Core::new(state, RealSys, samples.clone());
     c.sampling_error = sampling_error;
+    c.egress.lock().unwrap().set_local_ips(procfs::local_ipv4());
+    let conntrack_events = match conntrack::EventListener::bind() {
+        Ok(l) => Some(l),
+        Err(e) => {
+            tracing::warn!("egress SSH detection unavailable: {e:#}");
+            c.egress_error = Some(format!("{e:#}"));
+            None
+        }
+    };
     let core: Shared = Arc::new(Mutex::new(c));
     core.lock().unwrap().tick();
     if let Some((l, _)) = nflog {
         let access = core.lock().unwrap().access.clone();
         start_nflog(l, samples, access, core.clone());
+    }
+    if let Some(l) = conntrack_events {
+        let egress = core.lock().unwrap().egress.clone();
+        start_conntrack_events(l, egress, core.clone());
     }
     upgrade.clone().start_timer();
     let dir =
@@ -186,6 +203,77 @@ fn start_nflog(
             }
         })
         .expect("spawn nflog thread");
+}
+
+fn log_alert(a: &crate::egress::Alert) {
+    match a.kind {
+        crate::egress::AlertKind::SshBruteForce => tracing::warn!(
+            target: "egress",
+            "outbound SSH brute force suspected: {} new connections to {}:{}",
+            a.count.unwrap_or(0),
+            a.dst,
+            a.dport
+        ),
+        crate::egress::AlertKind::LongConn => tracing::warn!(
+            target: "egress",
+            "long-lived outbound connection to {}:{} ({} s)",
+            a.dst,
+            a.dport,
+            a.duration.unwrap_or(0)
+        ),
+    }
+}
+
+fn start_conntrack_events(
+    listener: conntrack::EventListener,
+    egress: Arc<Mutex<Detector>>,
+    core: Shared,
+) {
+    std::thread::Builder::new()
+        .name("conntrack-events".into())
+        .spawn(move || loop {
+            match listener.recv() {
+                Ok((conns, overruns)) => {
+                    if overruns > 0 {
+                        tracing::debug!("conntrack event socket overrun {overruns} time(s)");
+                    }
+                    let now = chrono::Utc::now();
+                    let mut d = egress.lock().unwrap();
+                    for c in &conns {
+                        if let Some(a) = d.on_new(c, now) {
+                            log_alert(&a);
+                        }
+                    }
+                }
+                Err(e) => {
+                    tracing::error!("conntrack events stopped: {e:#}");
+                    core.lock().unwrap().egress_error =
+                        Some(format!("conntrack events stopped: {e:#}"));
+                    return;
+                }
+            }
+        })
+        .expect("spawn conntrack-events thread");
+}
+
+/// Dump conntrack and feed the long-connection detector. Runs off the async workers.
+fn egress_scan(egress: &Mutex<Detector>) {
+    if !egress.lock().unwrap().config().enabled {
+        return;
+    }
+    let conns = match conntrack::list_with_state() {
+        Ok(c) => c,
+        Err(e) => {
+            tracing::debug!("egress scan: {e:#}");
+            return;
+        }
+    };
+    let ips = procfs::local_ipv4();
+    let mut d = egress.lock().unwrap();
+    d.set_local_ips(ips);
+    for a in d.on_scan(&conns, chrono::Utc::now()) {
+        log_alert(&a);
+    }
 }
 
 /// Bind the control socket with mode 0666; access is checked per request.
@@ -272,6 +360,8 @@ async fn main_loop(
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let conns = Arc::new(Semaphore::new(MAX_CONNS));
     let per_uid: Arc<Mutex<HashMap<u32, usize>>> = Arc::default();
+    let egress = core.lock().unwrap().egress.clone();
+    let mut ticks: u32 = 0;
     loop {
         tokio::select! {
             _ = term.recv() => { tracing::info!("SIGTERM received"); return Ok(0) }
@@ -301,6 +391,11 @@ async fn main_loop(
             _ = tick.tick() => {
                 let failed = with_core(&core, |c| c.tick()).await;
                 remote.after_tick(failed).await;
+                ticks = ticks.wrapping_add(1);
+                if ticks % EGRESS_SCAN_TICKS == 0 {
+                    let egress = egress.clone();
+                    let _ = tokio::task::spawn_blocking(move || egress_scan(&egress)).await;
+                }
             }
             r = listener.accept() => {
                 let (stream, _) = match r {

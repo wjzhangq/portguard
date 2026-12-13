@@ -235,6 +235,7 @@ pub struct Config {
     pub ports: std::collections::BTreeMap<u16, PortConfig>,
     /// Remote management server; `None` disables the remote client.
     pub server: Option<ServerConfig>,
+    pub egress: EgressConfig,
 }
 
 /// Sampling setting of one monitor port. `rate: None` uses `sample.rate`.
@@ -279,6 +280,32 @@ impl Default for SampleConfig {
             max_age: humantime::Duration::from_str("7d").unwrap(),
             rate: 100,
             access_rate: 5,
+        }
+    }
+}
+
+/// Outbound anomaly detection configuration (alert only, never blocks).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EgressConfig {
+    pub enabled: bool,
+    /// Sliding window for outbound SSH connection counting.
+    pub ssh_window: humantime::Duration,
+    /// New connections to one destination within `ssh_window` that raise an alert.
+    pub ssh_threshold: u32,
+    /// Minimum lifetime of an outbound TCP connection that raises an alert.
+    pub long_conn: humantime::Duration,
+    /// Extra whitelisted destinations, on top of the built-in private ranges.
+    pub allow: Vec<Net>,
+}
+
+impl Default for EgressConfig {
+    fn default() -> Self {
+        EgressConfig {
+            enabled: true,
+            ssh_window: humantime::Duration::from_str("60s").unwrap(),
+            ssh_threshold: 5,
+            long_conn: humantime::Duration::from_str("1h").unwrap(),
+            allow: Vec::new(),
         }
     }
 }

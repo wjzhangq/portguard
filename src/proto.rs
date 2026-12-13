@@ -101,6 +101,11 @@ pub enum Request {
     Procs {
         port: Option<u16>,
     },
+    /// Recent outbound anomaly alerts.
+    Egress {
+        #[serde(default)]
+        limit: Option<usize>,
+    },
 }
 
 impl Request {
@@ -115,6 +120,7 @@ impl Request {
                 | Request::ConfigGet { .. }
                 | Request::ListLs { .. }
                 | Request::Procs { .. }
+                | Request::Egress { .. }
         )
     }
 
@@ -135,7 +141,7 @@ impl Request {
             | Request::Stats { port }
             | Request::Samples { port }
             | Request::Procs { port } => *port,
-            Request::List | Request::Whoami | Request::Reload => None,
+            Request::List | Request::Whoami | Request::Reload | Request::Egress { .. } => None,
         }
     }
 }
@@ -241,6 +247,22 @@ pub enum Data {
     Procs {
         procs: Vec<ProcRow>,
     },
+    Egress(EgressInfo),
+}
+
+/// Egress alert log snapshot (`pgctl egress`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EgressInfo {
+    pub enabled: bool,
+    /// Alerts raised since the daemon started.
+    pub total: u64,
+    /// Alerts evicted because the log was full.
+    pub dropped: u64,
+    /// Why SSH brute-force detection is unavailable (event subscription failed).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unavailable: Option<String>,
+    /// Newest alerts, oldest first.
+    pub alerts: Vec<crate::egress::Alert>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

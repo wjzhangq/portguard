@@ -1,0 +1,557 @@
+//! Outbound anomaly detection. Alerts only: never blocks traffic or touches nftables rules.
+//!
+//! Two detectors, both pure (time is injected by the caller):
+//! - outbound SSH brute force, fed by ctnetlink NEW events (`Detector::on_new`);
+//! - long-lived outbound TCP connections, fed by periodic conntrack dumps (`Detector::on_scan`).
+
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::net::Ipv4Addr;
+
+use crate::conntrack::{self, Conn};
+use crate::types::EgressConfig;
+
+/// Maximum tracked destinations (SSH) and connections (long-lived TCP).
+pub const MAX_ENTRIES: usize = 10_000;
+
+/// Default capacity of the alert log.
+pub const MAX_LOG_ENTRIES: usize = 1_000;
+
+const SSH_PORT: u16 = 22;
+
+/// Alert kind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AlertKind {
+    /// Repeated new SSH connections to one external destination.
+    SshBruteForce,
+    /// Outbound TCP connection alive longer than the configured threshold.
+    LongConn,
+}
+
+/// One egress alert.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Alert {
+    /// Assigned by `EgressLog::push`, starting at 1.
+    pub seq: u64,
+    pub kind: AlertKind,
+    pub dst: Ipv4Addr,
+    pub dport: u16,
+    /// New connections inside the window (`ssh_brute_force` only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub count: Option<u32>,
+    /// Observed connection lifetime in seconds (`long_conn` only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration: Option<u64>,
+    pub ts: DateTime<Utc>,
+}
+
+/// Bounded alert log. The oldest alert is evicted when full and counted in `dropped`.
+#[derive(Debug)]
+pub struct EgressLog {
+    entries: VecDeque<Alert>,
+    capacity: usize,
+    seq: u64,
+    dropped: u64,
+}
+
+impl EgressLog {
+    pub fn new(capacity: usize) -> Self {
+        EgressLog {
+            entries: VecDeque::new(),
+            capacity: capacity.max(1),
+            seq: 0,
+            dropped: 0,
+        }
+    }
+
+    /// Store an alert, assign its sequence number and return the stored copy.
+    pub fn push(&mut self, mut alert: Alert) -> Alert {
+        self.seq += 1;
+        alert.seq = self.seq;
+        if self.entries.len() >= self.capacity {
+            self.entries.pop_front();
+            self.dropped += 1;
+        }
+        self.entries.push_back(alert.clone());
+        alert
+    }
+
+    /// The newest `limit` alerts, oldest first.
+    pub fn recent(&self, limit: usize) -> Vec<Alert> {
+        let skip = self.entries.len().saturating_sub(limit);
+        self.entries.iter().skip(skip).cloned().collect()
+    }
+
+    /// Alerts with `seq > after`, oldest first, plus how many such alerts were already evicted.
+    pub fn since(&self, after: u64) -> (u64, Vec<Alert>) {
+        let first = self.entries.front().map_or(self.seq + 1, |a| a.seq);
+        let lost = first.saturating_sub(after.saturating_add(1));
+        let v = self
+            .entries
+            .iter()
+            .filter(|a| a.seq > after)
+            .cloned()
+            .collect();
+        (lost, v)
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Alerts evicted because the log was full.
+    pub fn dropped(&self) -> u64 {
+        self.dropped
+    }
+
+    /// Sequence number of the newest alert (0 when none was ever logged).
+    pub fn last_seq(&self) -> u64 {
+        self.seq
+    }
+}
+
+impl Default for EgressLog {
+    fn default() -> Self {
+        EgressLog::new(MAX_LOG_ENTRIES)
+    }
+}
+
+/// Built-in destinations that are never treated as outbound.
+const DEFAULT_ALLOW: [(Ipv4Addr, u8); 6] = [
+    (Ipv4Addr::new(10, 0, 0, 0), 8),
+    (Ipv4Addr::new(172, 16, 0, 0), 12),
+    (Ipv4Addr::new(192, 168, 0, 0), 16),
+    (Ipv4Addr::new(100, 64, 0, 0), 10),
+    (Ipv4Addr::new(169, 254, 0, 0), 16),
+    (Ipv4Addr::new(127, 0, 0, 0), 8),
+];
+
+fn in_default_allow(ip: Ipv4Addr) -> bool {
+    let ip = u32::from(ip);
+    DEFAULT_ALLOW.iter().any(|&(net, len)| {
+        let mask = u32::MAX << (32 - len);
+        ip & mask == u32::from(net)
+    })
+}
+
+#[derive(Debug, Default)]
+struct SshPeer {
+    /// New connection times inside the current window, oldest first.
+    times: VecDeque<DateTime<Utc>>,
+    /// No further alert for this destination before this time.
+    cooldown_until: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug)]
+struct LongConn {
+    first_seen: DateTime<Utc>,
+    alerted: bool,
+}
+
+type ConnKey = (u8, Ipv4Addr, u16, Ipv4Addr, u16);
+
+fn key(c: &Conn) -> ConnKey {
+    (c.proto, c.src, c.sport, c.dst, c.dport)
+}
+
+/// Outbound anomaly detector. Every alert it raises is also stored in its `EgressLog`.
+#[derive(Debug)]
+pub struct Detector {
+    config: EgressConfig,
+    local_ips: HashSet<Ipv4Addr>,
+    ssh: HashMap<Ipv4Addr, SshPeer>,
+    long: HashMap<ConnKey, LongConn>,
+    pub log: EgressLog,
+}
+
+impl Detector {
+    pub fn new(config: EgressConfig) -> Self {
+        Detector {
+            config,
+            local_ips: HashSet::new(),
+            ssh: HashMap::new(),
+            long: HashMap::new(),
+            log: EgressLog::default(),
+        }
+    }
+
+    pub fn config(&self) -> &EgressConfig {
+        &self.config
+    }
+
+    /// Apply a reloaded configuration. SSH windows are reset when their parameters change;
+    /// long-connection timers are kept. Disabling clears all detector state.
+    pub fn set_config(&mut self, config: EgressConfig) {
+        if config.ssh_window != self.config.ssh_window
+            || config.ssh_threshold != self.config.ssh_threshold
+            || !config.enabled
+        {
+            self.ssh.clear();
+        }
+        if !config.enabled {
+            self.long.clear();
+        }
+        self.config = config;
+    }
+
+    /// Replace the set of local IPv4 addresses; only connections from these are outbound.
+    pub fn set_local_ips(&mut self, ips: impl IntoIterator<Item = Ipv4Addr>) {
+        self.local_ips = ips.into_iter().collect();
+    }
+
+    /// Whether `c` leaves this host for a non-whitelisted destination.
+    fn is_outbound(&self, c: &Conn) -> bool {
+        !c.is_local()
+            && self.local_ips.contains(&c.src)
+            && !self.local_ips.contains(&c.dst)
+            && !in_default_allow(c.dst)
+            && !self.config.allow.iter().any(|n| n.contains(c.dst))
+    }
+
+    fn window(&self) -> chrono::Duration {
+        chrono::Duration::from_std(*self.config.ssh_window).unwrap_or(chrono::Duration::MAX)
+    }
+
+    /// Handle one new connection event. Returns the alert it raised, if any.
+    pub fn on_new(&mut self, c: &Conn, now: DateTime<Utc>) -> Option<Alert> {
+        if !self.config.enabled
+            || c.proto != conntrack::TCP
+            || c.dport != SSH_PORT
+            || !self.is_outbound(c)
+        {
+            return None;
+        }
+        let window = self.window();
+        let threshold = self.config.ssh_threshold.max(1) as usize;
+        let cutoff = now
+            .checked_sub_signed(window)
+            .unwrap_or(DateTime::<Utc>::MIN_UTC);
+
+        if !self.ssh.contains_key(&c.dst) && self.ssh.len() >= MAX_ENTRIES {
+            // Evict idle destinations before giving up on the new one.
+            self.ssh.retain(|_, p| {
+                p.times.retain(|t| *t > cutoff);
+                !p.times.is_empty() || p.cooldown_until.is_some_and(|u| u > now)
+            });
+            if self.ssh.len() >= MAX_ENTRIES {
+                return None;
+            }
+        }
+
+        let peer = self.ssh.entry(c.dst).or_default();
+        while peer.times.front().is_some_and(|t| *t <= cutoff) {
+            peer.times.pop_front();
+        }
+        peer.times.push_back(now);
+        while peer.times.len() > threshold {
+            peer.times.pop_front();
+        }
+        if peer.times.len() < threshold || peer.cooldown_until.is_some_and(|u| u > now) {
+            return None;
+        }
+        peer.cooldown_until = Some(
+            now.checked_add_signed(window)
+                .unwrap_or(DateTime::<Utc>::MAX_UTC),
+        );
+        let count = peer.times.len() as u32;
+        Some(self.log.push(Alert {
+            seq: 0,
+            kind: AlertKind::SshBruteForce,
+            dst: c.dst,
+            dport: c.dport,
+            count: Some(count),
+            duration: None,
+            ts: now,
+        }))
+    }
+
+    /// Handle one conntrack dump (connection plus TCP state). Returns new alerts.
+    pub fn on_scan(&mut self, conns: &[(Conn, Option<u8>)], now: DateTime<Utc>) -> Vec<Alert> {
+        let mut alerts = Vec::new();
+        if !self.config.enabled {
+            self.long.clear();
+            return alerts;
+        }
+        let threshold =
+            chrono::Duration::from_std(*self.config.long_conn).unwrap_or(chrono::Duration::MAX);
+        let mut seen = HashSet::new();
+        for (c, state) in conns {
+            if c.proto != conntrack::TCP
+                || *state != Some(conntrack::TCP_ESTABLISHED)
+                || !self.is_outbound(c)
+            {
+                continue;
+            }
+            let k = key(c);
+            seen.insert(k);
+            if !self.long.contains_key(&k) {
+                if self.long.len() >= MAX_ENTRIES {
+                    continue;
+                }
+                self.long.insert(
+                    k,
+                    LongConn {
+                        first_seen: now,
+                        alerted: false,
+                    },
+                );
+            }
+            let entry = self.long.get_mut(&k).expect("entry inserted above");
+            let age = now.signed_duration_since(entry.first_seen);
+            if !entry.alerted && age >= threshold {
+                entry.alerted = true;
+                alerts.push(self.log.push(Alert {
+                    seq: 0,
+                    kind: AlertKind::LongConn,
+                    dst: c.dst,
+                    dport: c.dport,
+                    count: None,
+                    duration: Some(age.num_seconds().max(0) as u64),
+                    ts: now,
+                }));
+            }
+        }
+        self.long.retain(|k, _| seen.contains(k));
+        alerts
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::TimeZone;
+    use std::str::FromStr;
+
+    const LOCAL: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 1);
+    const REMOTE: Ipv4Addr = Ipv4Addr::new(203, 0, 113, 9);
+
+    fn t(secs: i64) -> DateTime<Utc> {
+        Utc.timestamp_opt(1_700_000_000 + secs, 0).unwrap()
+    }
+
+    fn conn(proto: u8, src: Ipv4Addr, dst: Ipv4Addr, sport: u16, dport: u16) -> Conn {
+        Conn {
+            proto,
+            src,
+            dst,
+            sport,
+            dport,
+        }
+    }
+
+    fn ssh(dst: Ipv4Addr, sport: u16) -> Conn {
+        conn(conntrack::TCP, LOCAL, dst, sport, SSH_PORT)
+    }
+
+    fn detector(config: EgressConfig) -> Detector {
+        let mut d = Detector::new(config);
+        d.set_local_ips([LOCAL]);
+        d
+    }
+
+    fn established(c: Conn) -> (Conn, Option<u8>) {
+        (c, Some(conntrack::TCP_ESTABLISHED))
+    }
+
+    #[test]
+    fn ssh_alert_at_threshold() {
+        let mut d = detector(EgressConfig::default());
+        for i in 0..4 {
+            assert!(d.on_new(&ssh(REMOTE, 40000 + i), t(i as i64)).is_none());
+        }
+        let a = d
+            .on_new(&ssh(REMOTE, 40004), t(4))
+            .expect("alert at 5th connection");
+        assert_eq!(a.kind, AlertKind::SshBruteForce);
+        assert_eq!(a.dst, REMOTE);
+        assert_eq!(a.count, Some(5));
+        assert_eq!(a.seq, 1);
+        assert_eq!(d.log.len(), 1);
+    }
+
+    #[test]
+    fn ssh_window_expires_old_connections() {
+        let mut d = detector(EgressConfig::default());
+        for i in 0..4 {
+            d.on_new(&ssh(REMOTE, 40000 + i), t(i as i64 * 20));
+        }
+        // The first connection (t=0) has left the 60s window by t=61.
+        assert!(d.on_new(&ssh(REMOTE, 40010), t(61)).is_none());
+        assert!(d.log.is_empty());
+    }
+
+    #[test]
+    fn ssh_cooldown_suppresses_repeat_alerts() {
+        let mut d = detector(EgressConfig::default());
+        for i in 0..5 {
+            d.on_new(&ssh(REMOTE, 40000 + i), t(i as i64));
+        }
+        assert_eq!(d.log.len(), 1);
+        for i in 5..20 {
+            assert!(d.on_new(&ssh(REMOTE, 40000 + i), t(i as i64)).is_none());
+        }
+        // Cooldown ends 60s after the alert at t=4.
+        assert!(d.on_new(&ssh(REMOTE, 41000), t(65)).is_some());
+        assert_eq!(d.log.len(), 2);
+    }
+
+    #[test]
+    fn ssh_ignores_whitelist_non_local_and_other_ports() {
+        let cfg = EgressConfig {
+            allow: vec!["203.0.113.0/24".parse().unwrap()],
+            ..EgressConfig::default()
+        };
+        let mut d = detector(cfg);
+        let private = Ipv4Addr::new(192, 168, 1, 5);
+        let other = Ipv4Addr::new(8, 8, 8, 8);
+        let foreign_src = Ipv4Addr::new(10, 9, 9, 9);
+        for i in 0..10 {
+            let s = 40000 + i;
+            assert!(d.on_new(&ssh(REMOTE, s), t(0)).is_none());
+            assert!(d.on_new(&ssh(private, s), t(0)).is_none());
+            assert!(d
+                .on_new(&conn(conntrack::TCP, foreign_src, other, s, 22), t(0))
+                .is_none());
+            assert!(d
+                .on_new(&conn(conntrack::TCP, LOCAL, other, s, 2222), t(0))
+                .is_none());
+            assert!(d
+                .on_new(&conn(conntrack::UDP, LOCAL, other, s, 22), t(0))
+                .is_none());
+        }
+        assert!(d.log.is_empty());
+    }
+
+    #[test]
+    fn disabled_detector_raises_nothing() {
+        let cfg = EgressConfig {
+            enabled: false,
+            ..EgressConfig::default()
+        };
+        let mut d = detector(cfg);
+        for i in 0..10 {
+            assert!(d.on_new(&ssh(REMOTE, 40000 + i), t(0)).is_none());
+        }
+        assert!(d.on_scan(&[established(ssh(REMOTE, 1))], t(0)).is_empty());
+        assert!(d
+            .on_scan(&[established(ssh(REMOTE, 1))], t(7200))
+            .is_empty());
+    }
+
+    #[test]
+    fn long_conn_alerts_once() {
+        let mut d = detector(EgressConfig::default());
+        let c = conn(conntrack::TCP, LOCAL, REMOTE, 50000, 443);
+        assert!(d.on_scan(&[established(c)], t(0)).is_empty());
+        assert!(d.on_scan(&[established(c)], t(3599)).is_empty());
+        let alerts = d.on_scan(&[established(c)], t(3600));
+        assert_eq!(alerts.len(), 1);
+        assert_eq!(alerts[0].kind, AlertKind::LongConn);
+        assert_eq!(alerts[0].dport, 443);
+        assert_eq!(alerts[0].duration, Some(3600));
+        assert!(d.on_scan(&[established(c)], t(7200)).is_empty());
+        assert_eq!(d.log.len(), 1);
+    }
+
+    #[test]
+    fn long_conn_timer_resets_when_connection_disappears() {
+        let mut d = detector(EgressConfig::default());
+        let c = conn(conntrack::TCP, LOCAL, REMOTE, 50000, 443);
+        d.on_scan(&[established(c)], t(0));
+        d.on_scan(&[], t(1800));
+        assert!(d.on_scan(&[established(c)], t(3600)).is_empty());
+        assert_eq!(d.on_scan(&[established(c)], t(7200)).len(), 1);
+    }
+
+    #[test]
+    fn long_conn_ignores_non_established_and_whitelisted() {
+        let mut d = detector(EgressConfig::default());
+        let c = conn(conntrack::TCP, LOCAL, REMOTE, 50000, 443);
+        let private = conn(
+            conntrack::TCP,
+            LOCAL,
+            Ipv4Addr::new(10, 1, 2, 3),
+            50001,
+            443,
+        );
+        let udp = conn(conntrack::UDP, LOCAL, REMOTE, 50002, 443);
+        let scan = [(c, Some(2)), (c, None), established(private), (udp, None)];
+        d.on_scan(&scan, t(0));
+        assert!(d.on_scan(&scan, t(7200)).is_empty());
+        assert!(d.long.is_empty());
+    }
+
+    #[test]
+    fn set_config_resets_ssh_state_on_change() {
+        let mut d = detector(EgressConfig::default());
+        for i in 0..4 {
+            d.on_new(&ssh(REMOTE, 40000 + i), t(0));
+        }
+        let cfg = EgressConfig {
+            ssh_threshold: 6,
+            ..EgressConfig::default()
+        };
+        d.set_config(cfg);
+        assert!(d.ssh.is_empty());
+        let c = conn(conntrack::TCP, LOCAL, REMOTE, 50000, 443);
+        d.on_scan(&[established(c)], t(0));
+        let cfg = EgressConfig {
+            long_conn: humantime::Duration::from_str("10m").unwrap(),
+            ..EgressConfig::default()
+        };
+        d.set_config(cfg);
+        assert_eq!(d.long.len(), 1);
+        assert_eq!(d.on_scan(&[established(c)], t(600)).len(), 1);
+    }
+
+    fn alert(n: u16) -> Alert {
+        Alert {
+            seq: 0,
+            kind: AlertKind::LongConn,
+            dst: REMOTE,
+            dport: n,
+            count: None,
+            duration: Some(1),
+            ts: t(0),
+        }
+    }
+
+    #[test]
+    fn log_overflow_recent_and_since() {
+        let mut log = EgressLog::new(3);
+        assert_eq!(log.since(0), (0, vec![]));
+        for n in 1..=5 {
+            log.push(alert(n));
+        }
+        assert_eq!(log.len(), 3);
+        assert_eq!(log.dropped(), 2);
+        assert_eq!(log.last_seq(), 5);
+        let seqs = |v: Vec<Alert>| v.into_iter().map(|a| a.seq).collect::<Vec<_>>();
+        assert_eq!(seqs(log.recent(2)), vec![4, 5]);
+        assert_eq!(seqs(log.recent(10)), vec![3, 4, 5]);
+        let (lost, v) = log.since(0);
+        assert_eq!((lost, seqs(v)), (2, vec![3, 4, 5]));
+        let (lost, v) = log.since(3);
+        assert_eq!((lost, seqs(v)), (0, vec![4, 5]));
+        assert_eq!(log.since(5), (0, vec![]));
+    }
+
+    #[test]
+    fn alert_json_shape() {
+        let mut a = alert(443);
+        a.seq = 7;
+        let v = serde_json::to_value(&a).unwrap();
+        assert_eq!(v["kind"], "long_conn");
+        assert_eq!(v["dst"], "203.0.113.9");
+        assert_eq!(v["duration"], 1);
+        assert!(v.get("count").is_none());
+        let back: Alert = serde_json::from_value(v).unwrap();
+        assert_eq!(back, a);
+    }
+}

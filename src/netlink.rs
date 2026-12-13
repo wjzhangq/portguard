@@ -670,6 +670,25 @@ pub fn open() -> Result<OwnedFd> {
     Ok(unsafe { OwnedFd::from_raw_fd(fd) })
 }
 
+/// Join a netlink multicast group.
+pub fn add_membership(fd: &OwnedFd, group: u32) -> Result<()> {
+    let val = group as i32;
+    let rc = unsafe {
+        libc::setsockopt(
+            fd.as_raw_fd(),
+            libc::SOL_NETLINK,
+            libc::NETLINK_ADD_MEMBERSHIP,
+            &val as *const _ as *const libc::c_void,
+            std::mem::size_of::<libc::c_int>() as u32,
+        )
+    };
+    if rc < 0 {
+        return Err(anyhow::Error::from(io::Error::last_os_error())
+            .context("setsockopt NETLINK_ADD_MEMBERSHIP"));
+    }
+    Ok(())
+}
+
 /// Build element expiration (in seconds from now).
 pub fn elem_expiration(secs: u64) -> Attrs {
     Attrs::new().be64(NFTA_SET_ELEM_EXPIRATION, secs)

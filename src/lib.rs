@@ -9,6 +9,7 @@ pub mod backend;
 pub mod config;
 pub mod conntrack;
 pub mod daemon;
+pub mod egress;
 pub mod install;
 pub mod netlink;
 pub mod nflog;

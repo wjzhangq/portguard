@@ -297,6 +297,8 @@ struct Sess<B: Backend, S: Sys> {
     ssh_sent: u64,
     /// A batch waits for `ssh_ack`; the next one goes out after it.
     ssh_inflight: bool,
+    /// Highest egress alert seq sent; kept across reconnects by `run`.
+    egress_sent: u64,
     /// Send pending SSH events at this time (merges bursts).
     ssh_due: Option<Instant>,
     /// (port, proto, pid) set of the last `procs_report`.
@@ -389,6 +391,7 @@ where
                     access_events: c.sampling_error.is_none()
                         && c.state.nflog_group.is_some()
                         && c.state.config.sample.access_rate > 0,
+                    egress_events: c.egress_error.is_none() && c.state.config.egress.enabled,
                     upgrade: up_ok,
                     upgrade_unavailable: up_why,
                 },
@@ -1022,6 +1025,34 @@ where
         Ok(())
     }
 
+    /// Send egress alerts newer than `egress_sent` (protocol.md 7.7) in
+    /// chunks; `dropped` goes in the first chunk only. The cursor moves
+    /// only after a chunk is sent, so a failed send retries next time.
+    async fn egress_events(&mut self) -> Result<()> {
+        let egress = self.core.lock().unwrap().egress.clone();
+        let after = self.egress_sent;
+        let (mut dropped, mut rest) =
+            blocking(move || egress.lock().unwrap().log.since(after)).await;
+        if rest.is_empty() && dropped == 0 {
+            return Ok(());
+        }
+        tracing::debug!(count = rest.len(), dropped, "sending egress_events");
+        while !rest.is_empty() || dropped > 0 {
+            let at = rest.len().min(msg::MAX_EGRESS_EVENTS);
+            let chunk: Vec<_> = rest.drain(..at).collect();
+            let last = chunk.last().map(|a| a.seq);
+            let batch = msg::EgressEvents {
+                dropped: std::mem::take(&mut dropped),
+                events: chunk,
+            };
+            self.send(&Envelope::new("egress_events", batch)).await?;
+            if let Some(seq) = last {
+                self.egress_sent = seq;
+            }
+        }
+        Ok(())
+    }
+
     /// Unknown types: v1 servers send no other requests, so only log.
     fn unknown(&self, env: &Envelope) {
         tracing::warn!("ignoring unknown message type {:?}", env.kind);
@@ -1086,6 +1117,7 @@ where
                 _ = stats.tick() => {
                     self.stats_report().await?;
                     self.access_events().await?;
+                    self.egress_events().await?;
                 }
                 _ = ports.tick() => self.ports_report().await?,
                 _ = procs.tick() => self.procs_report(true).await?,
@@ -1146,6 +1178,7 @@ async fn run<B, S>(
     let allow_http = server.url.to_ascii_lowercase().starts_with("ws://");
     let server_host = super::http::host_of(&server.url).unwrap_or_default();
     let mut attempt: u32 = 0;
+    let mut egress_sent: u64 = 0;
     loop {
         let mut end = End::default();
         match connect(&server).await {
@@ -1161,6 +1194,7 @@ async fn run<B, S>(
                     ssh: ssh.clone(),
                     ssh_sent: 0,
                     ssh_inflight: false,
+                    egress_sent,
                     ssh_due: None,
                     procs_last: None,
                     upgrade: upgrade.clone(),
@@ -1178,6 +1212,7 @@ async fn run<B, S>(
                     }
                 }
                 .await;
+                egress_sent = s.egress_sent;
                 {
                     let access = s.core.lock().unwrap().access.clone();
                     access.lock().unwrap().set_live(false);

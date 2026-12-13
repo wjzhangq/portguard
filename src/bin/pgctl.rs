@@ -34,6 +34,12 @@ enum Cmd {
     Whoami,
     /// Processes listening on ports (including Docker containers)
     Procs { port: Option<u16> },
+    /// Outbound anomaly alerts (SSH brute force, long-lived connections)
+    Egress {
+        /// Show at most this many recent alerts
+        #[arg(long, default_value_t = 100)]
+        limit: usize,
+    },
     /// Port configuration
     #[command(subcommand)]
     Config(ConfigCmd),
@@ -207,6 +213,7 @@ fn request(cmd: Cmd) -> Result<Request> {
         Cmd::Samples { port } => Request::Samples { port },
         Cmd::Whoami => Request::Whoami,
         Cmd::Procs { port } => Request::Procs { port },
+        Cmd::Egress { limit } => Request::Egress { limit: Some(limit) },
         Cmd::Reload => Request::Reload,
         Cmd::Config(ConfigCmd::Get { port }) => Request::ConfigGet { port },
         Cmd::Config(ConfigCmd::SetMode {
@@ -467,6 +474,44 @@ fn print(data: Data) {
                 ],
                 rows,
             );
+        }
+        Data::Egress(e) => {
+            let mut state = if e.enabled { "enabled" } else { "disabled" }.to_string();
+            if let Some(why) = &e.unavailable {
+                state += &format!(", ssh detection unavailable ({why})");
+            }
+            println!(
+                "egress detection: {state}; {} alerts total, {} evicted",
+                e.total, e.dropped
+            );
+            if e.alerts.is_empty() {
+                return;
+            }
+            let rows = e
+                .alerts
+                .into_iter()
+                .map(|a| {
+                    let kind = serde_json::to_value(a.kind)
+                        .ok()
+                        .and_then(|v| v.as_str().map(String::from))
+                        .unwrap_or_default();
+                    let detail = match (a.count, a.duration) {
+                        (Some(c), _) => format!("{c} connections"),
+                        (_, Some(d)) => {
+                            humantime::format_duration(Duration::from_secs(d)).to_string()
+                        }
+                        _ => "-".into(),
+                    };
+                    vec![
+                        a.seq.to_string(),
+                        time(a.ts),
+                        kind,
+                        format!("{}:{}", a.dst, a.dport),
+                        detail,
+                    ]
+                })
+                .collect();
+            table(&["SEQ", "TIME", "KIND", "DESTINATION", "DETAIL"], rows);
         }
     }
 }

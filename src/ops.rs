@@ -82,10 +82,14 @@ pub struct Core<B: Backend, S: Sys> {
     pub open: BTreeMap<u16, Protos>,
     /// Why sampling is unavailable (NFLOG bind failed), shown by `config get`.
     pub sampling_error: Option<String>,
+    /// Why egress detection is unavailable (ctnetlink bind failed), shown by `egress`.
+    pub egress_error: Option<String>,
     /// Counter totals carried over full table replaces (which zero counters).
     stats_base: BTreeMap<u16, Stat>,
     /// File hash at which removing expired entries failed; retried after it changes.
     expiry_blocked: Option<String>,
+    /// Egress anomaly detector.
+    pub egress: Arc<Mutex<crate::egress::Detector>>,
 }
 
 fn stat_of(mode: Mode, c: ChainCounters) -> Stat {
@@ -218,15 +222,19 @@ impl<B: Backend, S: Sys> Core<B, S> {
         let open = sys.listening();
         let sc = &state.config.sample;
         let access = AccessLog::new(sc.max_sources_per_port, sc.access_rate);
+        let egress_config = state.config.egress.clone();
+        let egress = Arc::new(Mutex::new(crate::egress::Detector::new(egress_config)));
         Self {
             state,
             sys,
             samples,
             access: Arc::new(Mutex::new(access)),
             open,
+            sampling_error: None,
+            egress_error: None,
             stats_base: BTreeMap::new(),
             expiry_blocked: None,
-            sampling_error: None,
+            egress,
         }
     }
 
@@ -313,6 +321,9 @@ impl<B: Backend, S: Sys> Core<B, S> {
     pub fn reload(&mut self) -> Result<Vec<String>> {
         let w = self.guarded(|s| s.reload())?;
         self.expiry_blocked = None;
+        // Update egress detector with new config
+        let config = self.state.config.egress.clone();
+        self.egress.lock().unwrap().set_config(config);
         Ok(w)
     }
 
@@ -441,6 +452,21 @@ impl<B: Backend, S: Sys> Core<B, S> {
                     }
                 }
                 Response::ok(Some(Data::Procs { procs }), m)
+            }
+            Request::Egress { limit } => {
+                let detector = self.egress.lock().unwrap();
+                let enabled = detector.config().enabled;
+                let total = detector.log.last_seq();
+                let dropped = detector.log.dropped();
+                let alerts = detector.log.recent(limit.unwrap_or(100));
+                let data = Data::Egress(crate::proto::EgressInfo {
+                    enabled,
+                    total,
+                    dropped,
+                    unavailable: self.egress_error.clone(),
+                    alerts,
+                });
+                Response::ok(Some(data), vec![])
             }
             Request::Reload => {
                 let mut m = self.reload()?;

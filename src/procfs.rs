@@ -707,3 +707,12 @@ pub fn interfaces() -> Vec<Iface> {
     }
     out.into_values().collect()
 }
+
+/// IPv4 addresses of all non-loopback interfaces.
+pub fn local_ipv4() -> Vec<Ipv4Addr> {
+    interfaces()
+        .iter()
+        .flat_map(|i| i.ipv4.iter())
+        .filter_map(|a| a.split('/').next()?.parse().ok())
+        .collect()
+}

@@ -1,12 +1,15 @@
 //! IPv4 conntrack over ctnetlink: list tracked connections and delete them
-//! (used to cut established connections when a source loses access).
+//! (used to cut established connections when a source loses access), and
+//! listen for new-connection events (egress detection).
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use std::net::Ipv4Addr;
+use std::os::fd::{AsRawFd, OwnedFd};
 
 use crate::netlink::{self as nl, Attrs};
 
 const NFNL_SUBSYS_CTNETLINK: u16 = 1;
+const IPCTNL_MSG_CT_NEW: u16 = 0;
 const IPCTNL_MSG_CT_GET: u16 = 1;
 const IPCTNL_MSG_CT_DELETE: u16 = 2;
 const CTA_TUPLE_ORIG: u16 = 1;
@@ -17,6 +20,13 @@ const CTA_IP_V4_DST: u16 = 2;
 const CTA_PROTO_NUM: u16 = 1;
 const CTA_PROTO_SRC_PORT: u16 = 2;
 const CTA_PROTO_DST_PORT: u16 = 3;
+const CTA_PROTOINFO: u16 = 4;
+const CTA_PROTOINFO_TCP: u16 = 1;
+const CTA_PROTOINFO_TCP_STATE: u16 = 1;
+/// Multicast group for new conntrack entries (NFNLGRP_CONNTRACK_NEW).
+const NFNLGRP_CONNTRACK_NEW: u32 = 1;
+/// TCP_CONNTRACK_ESTABLISHED in the kernel's tcp_conntrack enum.
+pub const TCP_ESTABLISHED: u8 = 3;
 pub const TCP: u8 = 6;
 pub const UDP: u8 = 17;
 
@@ -58,16 +68,98 @@ fn parse_tuple(data: &[u8]) -> Option<Conn> {
     })
 }
 
+/// Parse one conntrack message payload: the original tuple and, for TCP,
+/// the conntrack state (`CTA_PROTOINFO_TCP_STATE`).
+fn parse_entry(data: &[u8]) -> Option<(Conn, Option<u8>)> {
+    let a = nl::parse_attrs(data);
+    let conn = parse_tuple(nl::attr(&a, CTA_TUPLE_ORIG)?)?;
+    let state = nl::attr(&a, CTA_PROTOINFO)
+        .and_then(|p| nl::attr(&nl::parse_attrs(p), CTA_PROTOINFO_TCP).map(nl::parse_attrs))
+        .and_then(|t| nl::attr(&t, CTA_PROTOINFO_TCP_STATE)?.first().copied());
+    Some((conn, state))
+}
+
 /// All IPv4 TCP/UDP connections in the conntrack table.
 pub fn list() -> Result<Vec<Conn>> {
+    Ok(list_with_state()?.into_iter().map(|(c, _)| c).collect())
+}
+
+/// All IPv4 TCP/UDP connections with their TCP state (`None` for UDP).
+pub fn list_with_state() -> Result<Vec<(Conn, Option<u8>)>> {
     let fd = nl::open_with_timeout(2)?;
     let ty = NFNL_SUBSYS_CTNETLINK << 8 | IPCTNL_MSG_CT_GET;
     let resp = nl::request(&fd, ty, nl::NLM_F_DUMP, nl::NFPROTO_IPV4, 0, &[])?;
     Ok(resp
         .iter()
-        .filter_map(|r| parse_tuple(nl::attr(&nl::parse_attrs(&r.data), CTA_TUPLE_ORIG)?))
-        .filter(|c| c.proto == TCP || c.proto == UDP)
+        .filter_map(|r| parse_entry(&r.data))
+        .filter(|(c, _)| c.proto == TCP || c.proto == UDP)
         .collect())
+}
+
+/// Receiver for conntrack NEW events (IPv4 TCP/UDP only).
+pub struct EventListener {
+    fd: OwnedFd,
+}
+
+impl EventListener {
+    /// Subscribe to NFNLGRP_CONNTRACK_NEW. Needs CAP_NET_ADMIN and
+    /// nf_conntrack_netlink.
+    pub fn bind() -> Result<Self> {
+        let fd = nl::open().context("open conntrack event socket")?;
+        nl::add_membership(&fd, NFNLGRP_CONNTRACK_NEW).context("subscribe to conntrack events")?;
+        let size: libc::c_int = 1 << 20;
+        unsafe {
+            libc::setsockopt(
+                fd.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_RCVBUF,
+                &size as *const _ as *const libc::c_void,
+                std::mem::size_of::<libc::c_int>() as u32,
+            );
+        }
+        Ok(Self { fd })
+    }
+
+    /// Block until the next batch of events. Returns the new connections and
+    /// the number of socket buffer overruns (ENOBUFS) seen before the read.
+    pub fn recv(&self) -> Result<(Vec<Conn>, u64)> {
+        let mut buf = vec![0u8; 1 << 16];
+        let mut overruns = 0u64;
+        loop {
+            let n = unsafe {
+                libc::recv(
+                    self.fd.as_raw_fd(),
+                    buf.as_mut_ptr() as *mut _,
+                    buf.len(),
+                    0,
+                )
+            };
+            if n < 0 {
+                let e = std::io::Error::last_os_error();
+                match e.raw_os_error() {
+                    Some(libc::EINTR) => continue,
+                    Some(libc::ENOBUFS) => {
+                        overruns = overruns.saturating_add(1);
+                        continue;
+                    }
+                    _ => return Err(anyhow::Error::from(e).context("recv conntrack events")),
+                }
+            }
+            return Ok((parse_events(&buf[..n as usize]), overruns));
+        }
+    }
+}
+
+/// Decode a buffer of ctnetlink messages into new IPv4 TCP/UDP connections.
+fn parse_events(buf: &[u8]) -> Vec<Conn> {
+    let ty = NFNL_SUBSYS_CTNETLINK << 8 | IPCTNL_MSG_CT_NEW;
+    nl::decode_msgs(buf)
+        .iter()
+        .filter(|r| r.ty == ty)
+        .filter_map(|r| parse_entry(&r.data))
+        .map(|(c, _)| c)
+        .filter(|c| c.proto == TCP || c.proto == UDP)
+        .collect()
 }
 
 fn tuple_attrs(c: &Conn) -> Attrs {
@@ -122,5 +214,55 @@ mod tests {
             parse_tuple(nl::attr(&orig, CTA_TUPLE_ORIG).unwrap()),
             Some(c)
         );
+    }
+
+    fn out_conn(proto: u8) -> Conn {
+        Conn {
+            proto,
+            src: Ipv4Addr::new(10, 0, 0, 2),
+            dst: Ipv4Addr::new(203, 0, 113, 9),
+            sport: 50000,
+            dport: 22,
+        }
+    }
+
+    fn with_state(c: &Conn, state: u8) -> Attrs {
+        let tcp = Attrs::new().bytes(CTA_PROTOINFO_TCP_STATE, &[state]);
+        tuple_attrs(c).nest(CTA_PROTOINFO, Attrs::new().nest(CTA_PROTOINFO_TCP, tcp))
+    }
+
+    /// nlmsghdr + nfgenmsg + attributes, as the kernel sends them.
+    fn msg(ty: u16, attrs: &Attrs) -> Vec<u8> {
+        let len = 20 + attrs.0.len();
+        let mut b = Vec::new();
+        b.extend_from_slice(&(len as u32).to_ne_bytes());
+        b.extend_from_slice(&ty.to_ne_bytes());
+        b.extend_from_slice(&0u16.to_ne_bytes());
+        b.extend_from_slice(&[0u8; 8]);
+        b.extend_from_slice(&[nl::NFPROTO_IPV4, 0, 0, 0]);
+        b.extend_from_slice(&attrs.0);
+        b
+    }
+
+    #[test]
+    fn entry_with_tcp_state() {
+        let c = out_conn(TCP);
+        assert_eq!(
+            parse_entry(&with_state(&c, TCP_ESTABLISHED).0),
+            Some((c, Some(TCP_ESTABLISHED)))
+        );
+        let u = out_conn(UDP);
+        assert_eq!(parse_entry(&tuple_attrs(&u).0), Some((u, None)));
+    }
+
+    #[test]
+    fn events_keep_new_tcp_udp_only() {
+        let new = NFNL_SUBSYS_CTNETLINK << 8 | IPCTNL_MSG_CT_NEW;
+        let del = NFNL_SUBSYS_CTNETLINK << 8 | IPCTNL_MSG_CT_DELETE;
+        let mut buf = msg(new, &with_state(&out_conn(TCP), 1));
+        buf.extend(msg(new, &tuple_attrs(&out_conn(UDP))));
+        buf.extend(msg(new, &tuple_attrs(&out_conn(1)))); // ICMP
+        buf.extend(msg(del, &tuple_attrs(&out_conn(TCP))));
+        assert_eq!(parse_events(&buf), vec![out_conn(TCP), out_conn(UDP)]);
     }
 }

@@ -11,7 +11,7 @@ use std::path::Path;
 use std::str::FromStr;
 
 use crate::types::{
-    Config, Mac, Mode, Net, PortConfig, Rule, SampleConfig, SampleCtl, ServerConfig,
+    Config, EgressConfig, Mac, Mode, Net, PortConfig, Rule, SampleConfig, SampleCtl, ServerConfig,
 };
 
 pub const CONFIG_PATH: &str = "/etc/portguard/config.yaml";
@@ -50,6 +50,23 @@ struct RawConfig {
     ports: BTreeMap<u16, RawPort>,
     #[serde(skip_serializing_if = "Option::is_none")]
     server: Option<RawServer>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    egress: Option<RawEgress>,
+}
+
+#[derive(Debug, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct RawEgress {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    enabled: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ssh_window: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ssh_threshold: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    long_conn: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    allow: Vec<String>,
 }
 
 #[derive(Debug, Default, Deserialize, Serialize)]
@@ -297,6 +314,8 @@ pub fn parse(text: &str, now: chrono::DateTime<chrono::Utc>) -> Result<(Config, 
         None => None,
     };
 
+    let egress = parse_egress(raw.egress.unwrap_or_default())?;
+
     let config = Config {
         default_mode,
         protected_ports,
@@ -310,8 +329,43 @@ pub fn parse(text: &str, now: chrono::DateTime<chrono::Utc>) -> Result<(Config, 
         sample,
         ports,
         server,
+        egress,
     };
     Ok((config, warnings))
+}
+
+fn parse_egress(re: RawEgress) -> Result<EgressConfig> {
+    let mut e = EgressConfig::default();
+    if let Some(b) = re.enabled {
+        e.enabled = b;
+    }
+    let dur = |s: &str, at: &str| -> Result<humantime::Duration> {
+        let d = humantime::Duration::from_str(s)
+            .map_err(|err| anyhow!("{at}: invalid duration {s:?}: {err}"))?;
+        if d.as_secs() == 0 {
+            bail!("{at}: must be at least 1s");
+        }
+        Ok(d)
+    };
+    if let Some(s) = re.ssh_window {
+        e.ssh_window = dur(&s, "egress.ssh_window")?;
+    }
+    if let Some(n) = re.ssh_threshold {
+        if n == 0 {
+            bail!("egress.ssh_threshold: must be greater than 0");
+        }
+        e.ssh_threshold = n;
+    }
+    if let Some(s) = re.long_conn {
+        e.long_conn = dur(&s, "egress.long_conn")?;
+    }
+    for (i, s) in re.allow.iter().enumerate() {
+        let n = Net::from_str(s).map_err(|err| anyhow!("egress.allow[{}]: {err}", i + 1))?;
+        if !e.allow.contains(&n) {
+            e.allow.push(n);
+        }
+    }
+    Ok(e)
 }
 
 impl Config {
@@ -379,6 +433,13 @@ pub fn to_yaml(c: &Config) -> Result<String> {
         server: c.server.as_ref().map(|s| RawServer {
             url: s.url.clone(),
             insecure: s.insecure,
+        }),
+        egress: Some(RawEgress {
+            enabled: Some(c.egress.enabled),
+            ssh_window: Some(c.egress.ssh_window.to_string()),
+            ssh_threshold: Some(c.egress.ssh_threshold),
+            long_conn: Some(c.egress.long_conn.to_string()),
+            allow: c.egress.allow.iter().map(|n| n.to_string()).collect(),
         }),
     };
     Ok(serde_yaml::to_string(&raw)?)
@@ -595,5 +656,47 @@ ports:
         assert_eq!(loaded.config.server, c.server);
         assert_eq!(loaded.config.ports[&8080].sampling, c.ports[&8080].sampling);
         assert_eq!(loaded.config.ports[&9090].sampling, c.ports[&9090].sampling);
+    }
+
+    #[test]
+    fn parse_egress_defaults_and_values() {
+        let (c, _) = parse("", now()).unwrap();
+        assert_eq!(c.egress, EgressConfig::default());
+        let (c, _) = parse(
+            "egress: { enabled: false, ssh_window: 2m, ssh_threshold: 3, long_conn: 30m, \
+             allow: [203.0.113.0/24, 198.51.100.7, 203.0.113.9/24] }",
+            now(),
+        )
+        .unwrap();
+        let e = &c.egress;
+        assert!(!e.enabled);
+        assert_eq!(e.ssh_window.as_secs(), 120);
+        assert_eq!(e.ssh_threshold, 3);
+        assert_eq!(e.long_conn.as_secs(), 1800);
+        let allow: Vec<String> = e.allow.iter().map(|n| n.to_string()).collect();
+        assert_eq!(allow, ["203.0.113.0/24", "198.51.100.7"]);
+    }
+
+    #[test]
+    fn egress_validation() {
+        let bad = [
+            "egress: { ssh_threshold: 0 }",
+            "egress: { ssh_window: 0s }",
+            "egress: { long_conn: soon }",
+            "egress: { allow: [10.0.0.0/33] }",
+            "egress: { bogus: 1 }",
+        ];
+        for b in bad {
+            assert!(parse(b, now()).is_err(), "should fail: {b}");
+        }
+    }
+
+    #[test]
+    fn save_egress_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.yaml");
+        let (c, _) = parse("egress: { long_conn: 2h, allow: [198.51.100.0/24] }", now()).unwrap();
+        save(&path, &c, None).unwrap();
+        assert_eq!(load(&path).unwrap().config.egress, c.egress);
     }
 }
