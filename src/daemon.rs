@@ -206,6 +206,24 @@ fn start_nflog(
         .expect("spawn nflog thread");
 }
 
+/// Render alert processes as `name(pid)[container]`, comma-joined.
+fn format_procs(procs: &[crate::egress::AlertProc]) -> String {
+    if procs.is_empty() {
+        return "unknown process".to_string();
+    }
+    let mut parts: Vec<String> = Vec::new();
+    for p in procs {
+        let mut s = format!("{}({})", p.name, p.pid);
+        if let Some(c) = &p.container {
+            s.push_str(&format!("[{c}]"));
+        }
+        if !parts.contains(&s) {
+            parts.push(s);
+        }
+    }
+    parts.join(",")
+}
+
 fn log_alert(a: &crate::egress::Alert) {
     match a.kind {
         crate::egress::AlertKind::SshBruteForce => tracing::warn!(
@@ -215,13 +233,17 @@ fn log_alert(a: &crate::egress::Alert) {
             a.dst,
             a.dport
         ),
-        crate::egress::AlertKind::LongConn => tracing::warn!(
-            target: "egress",
-            "long-lived outbound connection to {}:{} ({} s)",
-            a.dst,
-            a.dport,
-            a.duration.unwrap_or(0)
-        ),
+        crate::egress::AlertKind::LongConn => {
+            let procs = format_procs(&a.procs);
+            tracing::warn!(
+                target: "egress",
+                "long-lived outbound connection to {}:{} ({} s) by {}",
+                a.dst,
+                a.dport,
+                a.duration.unwrap_or(0),
+                procs
+            );
+        }
     }
 }
 
@@ -272,7 +294,12 @@ fn egress_scan(egress: &Mutex<Detector>) {
     let ips = procfs::local_ipv4();
     let mut d = egress.lock().unwrap();
     d.set_local_ips(ips);
-    for a in d.on_scan(&conns, chrono::Utc::now()) {
+    for a in d.on_scan(&conns, chrono::Utc::now(), |c| {
+        procfs::conn_owners(c.src, c.sport, c.dst, c.dport)
+            .iter()
+            .map(crate::egress::AlertProc::from)
+            .collect()
+    }) {
         log_alert(&a);
     }
 }

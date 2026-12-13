@@ -30,6 +30,34 @@ pub enum AlertKind {
     LongConn,
 }
 
+/// Process information attached to an egress alert (when available).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AlertProc {
+    /// Process ID.
+    pub pid: u32,
+    /// Parent process ID.
+    pub ppid: u32,
+    /// Process name (comm).
+    pub name: String,
+    /// Full command line.
+    pub cmdline: String,
+    /// 12-char short container ID, `None` for host processes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub container: Option<String>,
+}
+
+impl From<&crate::procfs::ProcInfo> for AlertProc {
+    fn from(p: &crate::procfs::ProcInfo) -> Self {
+        AlertProc {
+            pid: p.pid,
+            ppid: p.ppid,
+            name: p.comm.clone(),
+            cmdline: p.cmdline.clone(),
+            container: p.container.clone(),
+        }
+    }
+}
+
 /// One egress alert.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Alert {
@@ -44,6 +72,9 @@ pub struct Alert {
     /// Observed connection lifetime in seconds (`long_conn` only).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub duration: Option<u64>,
+    /// Initiating processes for `long_conn` alerts (when available).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub procs: Vec<AlertProc>,
     pub ts: DateTime<Utc>,
 }
 
@@ -267,12 +298,18 @@ impl Detector {
             dport: c.dport,
             count: Some(count),
             duration: None,
+            procs: Vec::new(),
             ts: now,
         }))
     }
 
     /// Handle one conntrack dump (connection plus TCP state). Returns new alerts.
-    pub fn on_scan(&mut self, conns: &[(Conn, Option<u8>)], now: DateTime<Utc>) -> Vec<Alert> {
+    pub fn on_scan(
+        &mut self,
+        conns: &[(Conn, Option<u8>)],
+        now: DateTime<Utc>,
+        mut owners: impl FnMut(&Conn) -> Vec<AlertProc>,
+    ) -> Vec<Alert> {
         let mut alerts = Vec::new();
         if !self.config.enabled {
             self.long.clear();
@@ -306,6 +343,7 @@ impl Detector {
             let age = now.signed_duration_since(entry.first_seen);
             if !entry.alerted && age >= threshold {
                 entry.alerted = true;
+                let procs = owners(c);
                 alerts.push(self.log.push(Alert {
                     seq: 0,
                     kind: AlertKind::LongConn,
@@ -313,6 +351,7 @@ impl Detector {
                     dport: c.dport,
                     count: None,
                     duration: Some(age.num_seconds().max(0) as u64),
+                    procs,
                     ts: now,
                 }));
             }
@@ -438,9 +477,11 @@ mod tests {
         for i in 0..10 {
             assert!(d.on_new(&ssh(REMOTE, 40000 + i), t(0)).is_none());
         }
-        assert!(d.on_scan(&[established(ssh(REMOTE, 1))], t(0)).is_empty());
         assert!(d
-            .on_scan(&[established(ssh(REMOTE, 1))], t(7200))
+            .on_scan(&[established(ssh(REMOTE, 1))], t(0), |_| Vec::new())
+            .is_empty());
+        assert!(d
+            .on_scan(&[established(ssh(REMOTE, 1))], t(7200), |_| Vec::new())
             .is_empty());
     }
 
@@ -448,14 +489,21 @@ mod tests {
     fn long_conn_alerts_once() {
         let mut d = detector(EgressConfig::default());
         let c = conn(conntrack::TCP, LOCAL, REMOTE, 50000, 443);
-        assert!(d.on_scan(&[established(c)], t(0)).is_empty());
-        assert!(d.on_scan(&[established(c)], t(3599)).is_empty());
-        let alerts = d.on_scan(&[established(c)], t(3600));
+        assert!(d
+            .on_scan(&[established(c)], t(0), |_| Vec::new())
+            .is_empty());
+        assert!(d
+            .on_scan(&[established(c)], t(3599), |_| Vec::new())
+            .is_empty());
+        let alerts = d.on_scan(&[established(c)], t(3600), |_| Vec::new());
         assert_eq!(alerts.len(), 1);
         assert_eq!(alerts[0].kind, AlertKind::LongConn);
         assert_eq!(alerts[0].dport, 443);
         assert_eq!(alerts[0].duration, Some(3600));
-        assert!(d.on_scan(&[established(c)], t(7200)).is_empty());
+        assert!(alerts[0].procs.is_empty());
+        assert!(d
+            .on_scan(&[established(c)], t(7200), |_| Vec::new())
+            .is_empty());
         assert_eq!(d.log.len(), 1);
     }
 
@@ -463,10 +511,15 @@ mod tests {
     fn long_conn_timer_resets_when_connection_disappears() {
         let mut d = detector(EgressConfig::default());
         let c = conn(conntrack::TCP, LOCAL, REMOTE, 50000, 443);
-        d.on_scan(&[established(c)], t(0));
-        d.on_scan(&[], t(1800));
-        assert!(d.on_scan(&[established(c)], t(3600)).is_empty());
-        assert_eq!(d.on_scan(&[established(c)], t(7200)).len(), 1);
+        d.on_scan(&[established(c)], t(0), |_| Vec::new());
+        d.on_scan(&[], t(1800), |_| Vec::new());
+        assert!(d
+            .on_scan(&[established(c)], t(3600), |_| Vec::new())
+            .is_empty());
+        assert_eq!(
+            d.on_scan(&[established(c)], t(7200), |_| Vec::new()).len(),
+            1
+        );
     }
 
     #[test]
@@ -482,8 +535,8 @@ mod tests {
         );
         let udp = conn(conntrack::UDP, LOCAL, REMOTE, 50002, 443);
         let scan = [(c, Some(2)), (c, None), established(private), (udp, None)];
-        d.on_scan(&scan, t(0));
-        assert!(d.on_scan(&scan, t(7200)).is_empty());
+        d.on_scan(&scan, t(0), |_| Vec::new());
+        assert!(d.on_scan(&scan, t(7200), |_| Vec::new()).is_empty());
         assert!(d.long.is_empty());
     }
 
@@ -500,14 +553,17 @@ mod tests {
         d.set_config(cfg);
         assert!(d.ssh.is_empty());
         let c = conn(conntrack::TCP, LOCAL, REMOTE, 50000, 443);
-        d.on_scan(&[established(c)], t(0));
+        d.on_scan(&[established(c)], t(0), |_| Vec::new());
         let cfg = EgressConfig {
             long_conn: humantime::Duration::from_str("10m").unwrap(),
             ..EgressConfig::default()
         };
         d.set_config(cfg);
         assert_eq!(d.long.len(), 1);
-        assert_eq!(d.on_scan(&[established(c)], t(600)).len(), 1);
+        assert_eq!(
+            d.on_scan(&[established(c)], t(600), |_| Vec::new()).len(),
+            1
+        );
     }
 
     fn alert(n: u16) -> Alert {
@@ -518,8 +574,39 @@ mod tests {
             dport: n,
             count: None,
             duration: Some(1),
+            procs: Vec::new(),
             ts: t(0),
         }
+    }
+
+    fn proc_info() -> AlertProc {
+        AlertProc {
+            pid: 4321,
+            ppid: 1,
+            name: "curl".into(),
+            cmdline: "curl https://example.com".into(),
+            container: Some("0123456789ab".into()),
+        }
+    }
+
+    #[test]
+    fn long_conn_alert_carries_owner_processes() {
+        let mut d = detector(EgressConfig::default());
+        let c = conn(conntrack::TCP, LOCAL, REMOTE, 50000, 443);
+        let mut calls = Vec::new();
+        let mut owners = |x: &Conn| {
+            calls.push(*x);
+            vec![proc_info()]
+        };
+        assert!(d.on_scan(&[established(c)], t(0), &mut owners).is_empty());
+        assert!(d.on_scan(&[established(c)], t(60), &mut owners).is_empty());
+        let alerts = d.on_scan(&[established(c)], t(3600), &mut owners);
+        assert_eq!(alerts.len(), 1);
+        assert_eq!(alerts[0].procs, vec![proc_info()]);
+        assert_eq!(d.log.recent(1)[0].procs, vec![proc_info()]);
+        d.on_scan(&[established(c)], t(7200), &mut owners);
+        // The owner lookup runs only when the alert is raised.
+        assert_eq!(calls, vec![c]);
     }
 
     #[test]
@@ -551,6 +638,15 @@ mod tests {
         assert_eq!(v["dst"], "203.0.113.9");
         assert_eq!(v["duration"], 1);
         assert!(v.get("count").is_none());
+        assert!(v.get("procs").is_none());
+        let back: Alert = serde_json::from_value(v).unwrap();
+        assert_eq!(back, a);
+
+        a.procs = vec![proc_info()];
+        let v = serde_json::to_value(&a).unwrap();
+        assert_eq!(v["procs"][0]["pid"], 4321);
+        assert_eq!(v["procs"][0]["name"], "curl");
+        assert_eq!(v["procs"][0]["container"], "0123456789ab");
         let back: Alert = serde_json::from_value(v).unwrap();
         assert_eq!(back, a);
     }

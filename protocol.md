@@ -784,7 +784,7 @@ pgctl 的修改类命令和 `pgctl reload` 执行成功后，立即在本地生�
 客户端检测本机发起的对外连接中的两类异常，只告警，不阻断出站流量，也不改动 nftables 规则：
 
 - **SSH 爆破**（`ssh_brute_force`）：短时间内反复连接同一外部 IP 的 22 端口。客户端订阅 conntrack 新连接事件，按目的 IP 维护滑动窗口，窗口内新连接数达到阈值即告警；同一目的 IP 告警后进入冷却期（等于窗口长度），期间不重复告警。
-- **长连接**（`long_conn`）：到外部 IP 的 TCP 连接持续超过阈值。客户端每 60 秒 dump 一次 conntrack 表，按五元组记录首次看到的时间，持续超过阈值且仍为 ESTABLISHED 的连接告警一次。
+- **长连接**（`long_conn`）：到外部 IP 的 TCP 连接持续超过阈值。客户端每 60 秒 dump 一次 conntrack 表，按五元组记录首次看到的时间，持续超过阈值且仍为 ESTABLISHED 的连接告警一次。告警时客户端按五元组在 `/proc/net/tcp` 中找到对应的 socket，并记录持有它的进程（`procs`）。
 
 “对外连接”指源地址为本机 IP、目的地址不是本机 IP 且不在白名单中的连接。默认白名单为 10.0.0.0/8、172.16.0.0/12、192.168.0.0/16、100.64.0.0/10、169.254.0.0/16、127.0.0.0/8，加上本地配置的 `egress.allow`。
 
@@ -812,6 +812,12 @@ pgctl 的修改类命令和 `pgctl reload` 执行成功后，立即在本地生�
         "dst": "198.51.100.10",
         "dport": 443,
         "duration": 3630,
+        "procs": [
+          {
+            "pid": 4321, "ppid": 1, "name": "curl",
+            "cmdline": "curl -sS https://198.51.100.10/feed", "container": null
+          }
+        ],
         "ts": "2026-12-09T08:00:10Z"
       }
     ]
@@ -829,6 +835,7 @@ pgctl 的修改类命令和 `pgctl reload` 执行成功后，立即在本地生�
 | `dport`    | 目的端口。`ssh_brute_force` 固定为 `22`，`long_conn` 为连接的实际端口 |
 | `count`    | 仅 `ssh_brute_force`：告警时窗口内到该目的 IP 的新连接数 |
 | `duration` | 仅 `long_conn`：告警时连接已持续的秒数 |
+| `procs`    | 仅 `long_conn`：发起连接（持有该 socket）的进程数组，字段 `pid`、`ppid`、`name`、`cmdline`、`container` 与 `ports_report` 的 `procs` 相同。在告警时查询一次；连接已关闭、socket 不可见等原因找不到时省略该字段 |
 | `ts`       | 告警时间（UTC，ISO 8601） |
 
 说明：
@@ -1229,7 +1236,7 @@ pgctl 的修改类命令和 `pgctl reload` 执行成功后，立即在本地生�
 - 服务端校验 `ssh_events` 的字段：`user` 最长 64 字节，`key_fingerprint` 最长 128 字节，IP 和端口格式合法，每批最多 500 条；不合法的事件丢弃并记录日志，其余照常保存和确认。
 - 服务端同样校验 `access_events` 中的 IP/MAC 格式、端口范围和 `kind` 取值。非法事件丢弃，其余照常保存。
 - 服务端校验 `egress_events` 中 `dst` 的 IPv4 格式、`dport` 范围和 `kind` 取值。非法事件丢弃，其余照常保存。
-- 对外异常告警（`egress_events`）会把本机连接的外部目的地址上报至服务端，管理员应同样关注其隐私影响和保留策略。
+- 对外异常告警（`egress_events`）会把本机连接的外部目的地址，以及长连接发起进程的命令行上报至服务端，管理员应同样关注其隐私影响和保留策略。
 - 远程指令不能绕过本地安全约束：`protected_ports` 只能在本地修改，受保护端口不能设为 `deny`；网关 MAC 永远不能加入名单。策略指令里的 `force` 只能跳过 pgctl 中同样可以用 `--force` 跳过的确认。升级指令里的 `force` 只允许重新安装同一版本，不能跳过架构检查，也不能让不支持升级的进程执行升级。
 - 客户端校验服务端消息中的所有字段（端口范围、IP/MAC 格式、名单类型、字符串长度）。`comment` 最长 256 字节，单个端口的名单最多 10000 条，超出时返回 `invalid_argument`。
 - 所有远程修改与 pgctl 修改一样写入客户端审计日志，记录 `operator`、`cmd`、`revision` 和修改前后的名单。服务端记录收到的每条 `op`，包括被拒绝的。

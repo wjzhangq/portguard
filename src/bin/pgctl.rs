@@ -502,16 +502,35 @@ fn print(data: Data) {
                         }
                         _ => "-".into(),
                     };
+                    let procs = if a.procs.is_empty() {
+                        "-".to_string()
+                    } else {
+                        let mut parts: Vec<String> = Vec::new();
+                        for p in &a.procs {
+                            let mut s = format!("{}({})", p.name, p.pid);
+                            if let Some(c) = &p.container {
+                                s.push_str(&format!("[{c}]"));
+                            }
+                            if !parts.contains(&s) {
+                                parts.push(s);
+                            }
+                        }
+                        parts.join(",")
+                    };
                     vec![
                         a.seq.to_string(),
                         time(a.ts),
                         kind,
                         format!("{}:{}", a.dst, a.dport),
                         detail,
+                        procs,
                     ]
                 })
                 .collect();
-            table(&["SEQ", "TIME", "KIND", "DESTINATION", "DETAIL"], rows);
+            table(
+                &["SEQ", "TIME", "KIND", "DESTINATION", "DETAIL", "PROCESS"],
+                rows,
+            );
         }
     }
 }

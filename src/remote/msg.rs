@@ -238,7 +238,7 @@ pub struct AccessEvents {
 pub const MAX_ACCESS_EVENTS: usize = 1000;
 
 /// One outbound anomaly alert on the wire: `{seq, kind, dst, dport,
-/// count | duration, ts}`.
+/// count | duration, procs?, ts}`. `procs` is set only for `long_conn`.
 pub type EgressEvent = crate::egress::Alert;
 
 /// `egress_events`: alerts with `seq` above the last one sent in this

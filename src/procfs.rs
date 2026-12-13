@@ -71,6 +71,39 @@ pub fn parse_socket_inodes(text: &str, tcp: bool) -> Vec<(u16, u64)> {
     out
 }
 
+/// `ADDR:PORT` hex pair from /proc/net/tcp. The address is the raw
+/// network-order u32 printed in host byte order.
+fn parse_hex_v4(s: &str) -> Option<(Ipv4Addr, u16)> {
+    let (a, p) = s.split_once(':')?;
+    if a.len() != 8 {
+        return None;
+    }
+    let ip = u32::from_str_radix(a, 16).ok()?;
+    let port = u16::from_str_radix(p, 16).ok()?;
+    Some((Ipv4Addr::from(ip.to_ne_bytes()), port))
+}
+
+/// ESTABLISHED (st=01) rows of /proc/net/tcp as
+/// (local ip, local port, remote ip, remote port, inode).
+pub fn parse_conn_inodes(text: &str) -> Vec<(Ipv4Addr, u16, Ipv4Addr, u16, u64)> {
+    let mut out = Vec::new();
+    for line in text.lines().skip(1) {
+        let f: Vec<&str> = line.split_whitespace().collect();
+        if f.len() < 10 || f[3] != "01" {
+            continue;
+        }
+        let (Some((lip, lport)), Some((rip, rport)), Ok(inode)) =
+            (parse_hex_v4(f[1]), parse_hex_v4(f[2]), f[9].parse::<u64>())
+        else {
+            continue;
+        };
+        if inode != 0 {
+            out.push((lip, lport, rip, rport, inode));
+        }
+    }
+    out
+}
+
 /// Inclusive ephemeral port range; unconnected UDP client sockets in it are ignored.
 fn local_port_range() -> (u16, u16) {
     fs::read_to_string("/proc/sys/net/ipv4/ip_local_port_range")
@@ -456,6 +489,21 @@ fn proxy_inner(snap: &Snapshot, cip: Ipv4Addr, cport: u16, proto: &str) -> Vec<P
     Vec::new()
 }
 
+/// Processes holding the established IPv4 TCP socket `src:sport -> dst:dport`
+/// in the host network namespace. Empty when the socket is gone or not visible.
+pub fn conn_owners(src: Ipv4Addr, sport: u16, dst: Ipv4Addr, dport: u16) -> Vec<ProcInfo> {
+    let text = fs::read_to_string("/proc/net/tcp").unwrap_or_default();
+    let inodes: BTreeSet<u64> = parse_conn_inodes(&text)
+        .into_iter()
+        .filter(|&(l, lp, r, rp, _)| l == src && lp == sport && r == dst && rp == dport)
+        .map(|(.., i)| i)
+        .collect();
+    if inodes.is_empty() {
+        return Vec::new();
+    }
+    snapshot().holders(&inodes)
+}
+
 /// Processes holding each listening port (all ports, or just `port`).
 /// docker-proxy holders are followed into the target container.
 pub fn owners(port: Option<u16>) -> Vec<PortOwner> {
@@ -631,6 +679,41 @@ docker0\tbad\t00000000\t0001\t0\t0\t0\t0000FFFF\t0\t0\t0\n";
         let text = "sl  local_address                         remote_address                        st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n1:   00000000:1F90 0100007F:54321 01 00000000:00000000 00:00000000 00000000 1000 0 12345 10 0\n";
         let ports = parse_socket_inodes(text, true);
         assert_eq!(ports, vec![]);
+    }
+
+    #[test]
+    fn conn_inodes_parses_established_rows() {
+        let text = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n\
+   0: 00000000:0016 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 1111 1 0 100 0 0 10 0\n\
+   1: 0F02000A:C350 22D8B85D:01BB 01 00000000:00000000 02:00000A3B 00000000  1000        0 2222 2 0 20 4 30 10 -1\n\
+   2: 0F02000A:C351 22D8B85D:01BB 06 00000000:00000000 03:00000A3B 00000000     0        0 0 3 0 0 0 0 0\n";
+        assert_eq!(
+            parse_conn_inodes(text),
+            vec![(
+                Ipv4Addr::new(10, 0, 2, 15),
+                50000,
+                Ipv4Addr::new(93, 184, 216, 34),
+                443,
+                2222
+            )]
+        );
+    }
+
+    #[test]
+    fn conn_owners_finds_current_process() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let s = std::net::TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        let (_peer, _) = l.accept().unwrap();
+        let (local, remote) = (s.local_addr().unwrap(), s.peer_addr().unwrap());
+        let v4 = |a: std::net::SocketAddr| match a.ip() {
+            std::net::IpAddr::V4(ip) => ip,
+            _ => unreachable!(),
+        };
+        let owners = conn_owners(v4(local), local.port(), v4(remote), remote.port());
+        assert!(
+            owners.iter().any(|p| p.pid == std::process::id()),
+            "own pid not found in {owners:?}"
+        );
     }
 
     #[test]
