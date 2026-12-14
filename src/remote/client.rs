@@ -1017,7 +1017,12 @@ where
                             })
                             .collect();
                         blocking(move || {
-                            core.lock().unwrap().rule_hits.lock().unwrap().merge(put_back)
+                            core.lock()
+                                .unwrap()
+                                .rule_hits
+                                .lock()
+                                .unwrap()
+                                .merge(put_back)
                         })
                         .await;
                     }
