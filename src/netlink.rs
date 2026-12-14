@@ -667,7 +667,28 @@ pub fn open() -> Result<OwnedFd> {
     if fd < 0 {
         return Err(anyhow::Error::from(io::Error::last_os_error()).context("open netlink socket"));
     }
-    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+
+    // Request that error replies do not echo the original request payload.
+    // This prevents ENOBUFS from hiding the real error label when a large
+    // batch fails.
+    let cap_ack: libc::c_int = 1;
+    let rc = unsafe {
+        libc::setsockopt(
+            fd.as_raw_fd(),
+            libc::SOL_NETLINK,
+            libc::NETLINK_CAP_ACK,
+            &cap_ack as *const _ as *const libc::c_void,
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        )
+    };
+    if rc < 0 {
+        return Err(
+            anyhow::Error::from(io::Error::last_os_error()).context("setsockopt NETLINK_CAP_ACK")
+        );
+    }
+
+    Ok(fd)
 }
 
 /// Join a netlink multicast group.
@@ -848,12 +869,82 @@ pub fn decode_msgs(buf: &[u8]) -> Vec<Resp> {
     out
 }
 
+/// Receive-buffer budget per batch message. Every message carries NLM_F_ACK
+/// and each ACK is its own skb, charged by truesize (well under 1 KiB for a
+/// plain ACK). With NETLINK_CAP_ACK, error replies are small and do not echo
+/// the original request, so 2 KiB per message is ample.
+const RCVBUF_PER_MSG: usize = 2048;
+/// Headroom for the batch begin/end messages and skb overhead.
+const BUF_BASE: usize = 64 * 1024;
+
+/// Current socket buffer size (`SO_RCVBUF` / `SO_SNDBUF`) as reported by
+/// the kernel, which doubles the requested value for bookkeeping overhead.
+fn sockbuf(fd: &OwnedFd, opt: libc::c_int) -> Option<usize> {
+    let mut val: libc::c_int = 0;
+    let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+    let rc = unsafe {
+        libc::getsockopt(
+            fd.as_raw_fd(),
+            libc::SOL_SOCKET,
+            opt,
+            &mut val as *mut _ as *mut libc::c_void,
+            &mut len,
+        )
+    };
+    (rc == 0).then_some(val.max(0) as usize)
+}
+
+/// Grow a socket buffer to at least `want` bytes; never shrinks it.
+/// `force` (SO_*BUFFORCE) bypasses net.core.[rw]mem_max but needs
+/// CAP_NET_ADMIN; on failure fall back to `opt`, which the kernel caps.
+fn grow_sockbuf(fd: &OwnedFd, opt: libc::c_int, force: libc::c_int, want: usize) -> Result<()> {
+    if sockbuf(fd, opt).is_some_and(|cur| cur >= want) {
+        return Ok(());
+    }
+    let val = libc::c_int::try_from(want).unwrap_or(libc::c_int::MAX / 2);
+    let set = |o: libc::c_int| unsafe {
+        libc::setsockopt(
+            fd.as_raw_fd(),
+            libc::SOL_SOCKET,
+            o,
+            &val as *const _ as *const libc::c_void,
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        )
+    };
+    if set(force) == 0 || set(opt) == 0 {
+        return Ok(());
+    }
+    Err(anyhow::Error::from(io::Error::last_os_error()).context("setsockopt socket buffer"))
+}
+
+/// Size the socket buffers for one batch of `msgs` messages, `bytes` long.
+/// The kernel rejects a sendmsg larger than the send buffer with EMSGSIZE,
+/// and drops ACKs that do not fit the receive buffer (recv then fails with
+/// ENOBUFS). Both defaults (net.core.[rw]mem_default, ~208 KiB) are too
+/// small for a full-table replace with a few hundred ports.
+pub fn ensure_bufs(fd: &OwnedFd, msgs: usize, bytes: usize) -> Result<()> {
+    grow_sockbuf(
+        fd,
+        libc::SO_SNDBUF,
+        libc::SO_SNDBUFFORCE,
+        BUF_BASE.saturating_add(bytes),
+    )?;
+    grow_sockbuf(
+        fd,
+        libc::SO_RCVBUF,
+        libc::SO_RCVBUFFORCE,
+        BUF_BASE.saturating_add(msgs.saturating_mul(RCVBUF_PER_MSG)),
+    )
+}
+
 /// Send `msgs` as one batch and collect the replies. The kernel processes
 /// a batch synchronously inside sendmsg, so every reply is queued when
-/// `send` returns and a non-blocking drain picks them all up.
+/// `send` returns and a non-blocking drain picks them all up; the socket
+/// buffers are sized up front so the batch fits and no reply is dropped.
 /// Returns (non-ACK replies, first error labeled with the failing message).
 pub fn send(fd: &OwnedFd, msgs: &[Msg]) -> Result<(Vec<Resp>, Option<String>)> {
     let batch = encode_batch(msgs);
+    ensure_bufs(fd, msgs.len(), batch.len())?;
     let n = unsafe {
         libc::send(
             fd.as_raw_fd(),
