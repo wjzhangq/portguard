@@ -9,6 +9,7 @@
 //! `upgrade_rolled_back` after its next welcome. Every event carries the
 //! server's `upgrade_id`.
 
+use super::http::Source;
 use super::msg::{ErrorObj, Event, UpgradeArgs};
 use super::store::write_atomic;
 use crate::proto::ErrorCode;
@@ -500,13 +501,8 @@ impl Upgrade {
 
     /// Validate `args` and start the download in the background. Returns the
     /// accepted `upgrade_id`. Failures are queued as `upgrade_failed` events;
-    /// success makes the daemon exit. `server_host` is the `server.url` host.
-    pub fn begin(
-        self: &Arc<Self>,
-        args: UpgradeArgs,
-        allow_http: bool,
-        server_host: &str,
-    ) -> Result<String, ErrorObj> {
+    /// success makes the daemon exit. `src` limits where the file may come from.
+    pub fn begin(self: &Arc<Self>, args: UpgradeArgs, src: &Source) -> Result<String, ErrorObj> {
         if let Some(why) = &self.unavailable {
             return Err(ErrorObj::new(
                 ErrorCode::Unavailable,
@@ -523,7 +519,7 @@ impl Upgrade {
                 ),
             ));
         }
-        args.validate(allow_http, MAX_SIZE, server_host)
+        args.validate(src.allow_http, MAX_SIZE, &src.host)
             .map_err(|e| ErrorObj::new(ErrorCode::InvalidArgument, e))?;
         if !args.force && args.version == VERSION {
             return Err(ErrorObj::new(
@@ -548,13 +544,13 @@ impl Upgrade {
             g.busy = true;
         }
         let id = args.upgrade_id.clone();
-        let host = server_host.to_string();
+        let src = src.clone();
         let this = self.clone();
         tokio::spawn(async move {
             let (id, to) = (args.upgrade_id.clone(), args.version.clone());
             // The url holds a one-time token: log the host only.
-            tracing::info!("upgrade {id} to {to}: downloading from {host}");
-            let r = this.run_upgrade(p, args, allow_http, &host).await;
+            tracing::info!("upgrade {id} to {to}: downloading from {}", src.host);
+            let r = this.run_upgrade(p, args, &src).await;
             this.inner.lock().unwrap().busy = false;
             match r {
                 Ok(()) => tracing::info!("upgrade {id} to {to}: installed, restarting"),
@@ -576,24 +572,17 @@ impl Upgrade {
         &self,
         p: Paths,
         args: UpgradeArgs,
-        allow_http: bool,
-        host: &str,
+        src: &Source,
     ) -> Result<(), StepError> {
         let new = p.new.clone();
-        let r = self.stages(p, args, allow_http, host).await;
+        let r = self.stages(p, args, src).await;
         if r.is_err() {
             let _ = fs::remove_file(&new);
         }
         r
     }
 
-    async fn stages(
-        &self,
-        p: Paths,
-        args: UpgradeArgs,
-        allow_http: bool,
-        host: &str,
-    ) -> Result<(), StepError> {
+    async fn stages(&self, p: Paths, args: UpgradeArgs, src: &Source) -> Result<(), StepError> {
         let id = args.upgrade_id.as_str();
         self.push(progress_event(id, "download", Some((0, args.size))));
         let _ = fs::remove_file(&p.new);
@@ -616,15 +605,7 @@ impl Upgrade {
         };
         let r = tokio::time::timeout(
             DOWNLOAD_TIMEOUT,
-            super::http::download(
-                &args.url,
-                args.size,
-                &mut f,
-                &mut hasher,
-                allow_http,
-                host,
-                &mut report,
-            ),
+            super::http::download(&args.url, args.size, &mut f, &mut hasher, src, &mut report),
         )
         .await;
         drop(f);
