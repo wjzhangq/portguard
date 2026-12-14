@@ -191,6 +191,9 @@ fn key(c: &Conn) -> ConnKey {
     (c.proto, c.src, c.sport, c.dst, c.dport)
 }
 
+/// Max distinct destination ports kept in an egress summary.
+pub const SUMMARY_TOP_DPORTS: usize = 20;
+
 /// Outbound anomaly detector. Every alert it raises is also stored in its `EgressLog`.
 #[derive(Debug)]
 pub struct Detector {
@@ -199,6 +202,16 @@ pub struct Detector {
     ssh: HashMap<Ipv4Addr, SshPeer>,
     long: HashMap<ConnKey, LongConn>,
     pub log: EgressLog,
+    /// NEW outbound TCP/UDP counts by dport since the last [`Detector::take_summary`].
+    new_tcp: HashMap<u16, u64>,
+    new_udp: HashMap<u16, u64>,
+    new_tcp_total: u64,
+    new_udp_total: u64,
+    /// Established outbound TCP by dport from the last [`Detector::on_scan`].
+    est_by_dport: HashMap<u16, u64>,
+    est_total: u64,
+    /// Instant of the previous `take_summary` (for `interval_secs`).
+    summary_since: Option<DateTime<Utc>>,
 }
 
 impl Detector {
@@ -209,6 +222,13 @@ impl Detector {
             ssh: HashMap::new(),
             long: HashMap::new(),
             log: EgressLog::default(),
+            new_tcp: HashMap::new(),
+            new_udp: HashMap::new(),
+            new_tcp_total: 0,
+            new_udp_total: 0,
+            est_by_dport: HashMap::new(),
+            est_total: 0,
+            summary_since: None,
         }
     }
 
@@ -227,6 +247,7 @@ impl Detector {
         }
         if !config.enabled {
             self.long.clear();
+            self.clear_summary();
         }
         self.config = config;
     }
@@ -237,7 +258,7 @@ impl Detector {
     }
 
     /// Whether `c` leaves this host for a non-whitelisted destination.
-    fn is_outbound(&self, c: &Conn) -> bool {
+    pub(crate) fn is_outbound(&self, c: &Conn) -> bool {
         !c.is_local()
             && self.local_ips.contains(&c.src)
             && !self.local_ips.contains(&c.dst)
@@ -249,8 +270,75 @@ impl Detector {
         chrono::Duration::from_std(*self.config.ssh_window).unwrap_or(chrono::Duration::MAX)
     }
 
+    fn clear_summary(&mut self) {
+        self.new_tcp.clear();
+        self.new_udp.clear();
+        self.new_tcp_total = 0;
+        self.new_udp_total = 0;
+        self.est_by_dport.clear();
+        self.est_total = 0;
+        self.summary_since = None;
+    }
+
+    /// Count one NEW outbound connection for `egress_summary` (all ports/protos).
+    pub fn on_new_count(&mut self, c: &Conn) {
+        if !self.config.enabled || !self.is_outbound(c) {
+            return;
+        }
+        match c.proto {
+            conntrack::TCP => {
+                self.new_tcp_total = self.new_tcp_total.saturating_add(1);
+                *self.new_tcp.entry(c.dport).or_default() += 1;
+            }
+            conntrack::UDP => {
+                self.new_udp_total = self.new_udp_total.saturating_add(1);
+                *self.new_udp.entry(c.dport).or_default() += 1;
+            }
+            _ => {}
+        }
+    }
+
+    /// Drain NEW counters and the last established snapshot into a summary.
+    pub fn take_summary(&mut self, now: DateTime<Utc>) -> crate::remote::msg::EgressSummary {
+        let interval_secs = self
+            .summary_since
+            .map(|t| (now - t).num_seconds().max(0) as u64)
+            .unwrap_or(0);
+        self.summary_since = Some(now);
+
+        let mut dports: HashSet<u16> = self.new_tcp.keys().copied().collect();
+        dports.extend(self.new_udp.keys().copied());
+        dports.extend(self.est_by_dport.keys().copied());
+        let mut by_dport: Vec<crate::remote::msg::EgressDport> = dports
+            .into_iter()
+            .map(|dport| crate::remote::msg::EgressDport {
+                dport,
+                new_tcp: self.new_tcp.remove(&dport).unwrap_or(0),
+                new_udp: self.new_udp.remove(&dport).unwrap_or(0),
+                established: *self.est_by_dport.get(&dport).unwrap_or(&0),
+            })
+            .collect();
+        by_dport.sort_by(|a, b| {
+            let a_n = a.new_tcp + a.new_udp + a.established;
+            let b_n = b.new_tcp + b.new_udp + b.established;
+            b_n.cmp(&a_n).then(a.dport.cmp(&b.dport))
+        });
+        by_dport.truncate(SUMMARY_TOP_DPORTS);
+        self.new_tcp.clear();
+        self.new_udp.clear();
+        crate::remote::msg::EgressSummary {
+            interval_secs,
+            new_tcp: std::mem::take(&mut self.new_tcp_total),
+            new_udp: std::mem::take(&mut self.new_udp_total),
+            established: self.est_total,
+            by_dport,
+        }
+    }
+
     /// Handle one new connection event. Returns the alert it raised, if any.
+    /// Counts all outbound NEW connections for the summary first.
     pub fn on_new(&mut self, c: &Conn, now: DateTime<Utc>) -> Option<Alert> {
+        self.on_new_count(c);
         if !self.config.enabled
             || c.proto != conntrack::TCP
             || c.dport != SSH_PORT
@@ -313,11 +401,15 @@ impl Detector {
         let mut alerts = Vec::new();
         if !self.config.enabled {
             self.long.clear();
+            self.est_by_dport.clear();
+            self.est_total = 0;
             return alerts;
         }
         let threshold =
             chrono::Duration::from_std(*self.config.long_conn).unwrap_or(chrono::Duration::MAX);
         let mut seen = HashSet::new();
+        let mut est_by_dport: HashMap<u16, u64> = HashMap::new();
+        let mut est_total = 0u64;
         for (c, state) in conns {
             if c.proto != conntrack::TCP
                 || *state != Some(conntrack::TCP_ESTABLISHED)
@@ -325,6 +417,8 @@ impl Detector {
             {
                 continue;
             }
+            est_total = est_total.saturating_add(1);
+            *est_by_dport.entry(c.dport).or_default() += 1;
             let k = key(c);
             seen.insert(k);
             if !self.long.contains_key(&k) {
@@ -357,6 +451,8 @@ impl Detector {
             }
         }
         self.long.retain(|k, _| seen.contains(k));
+        self.est_by_dport = est_by_dport;
+        self.est_total = est_total;
         alerts
     }
 }
@@ -627,6 +723,38 @@ mod tests {
         let (lost, v) = log.since(3);
         assert_eq!((lost, seqs(v)), (0, vec![4, 5]));
         assert_eq!(log.since(5), (0, vec![]));
+    }
+
+    #[test]
+    fn summary_counts_new_and_established() {
+        let mut d = detector(EgressConfig::default());
+        let other = Ipv4Addr::new(8, 8, 8, 8);
+        for i in 0..3 {
+            d.on_new_count(&conn(conntrack::TCP, LOCAL, REMOTE, 40000 + i, 443));
+        }
+        d.on_new_count(&conn(conntrack::UDP, LOCAL, REMOTE, 50000, 53));
+        d.on_new_count(&conn(conntrack::TCP, LOCAL, other, 50001, 22));
+        // Whitelisted / non-outbound ignored.
+        d.on_new_count(&conn(
+            conntrack::TCP,
+            LOCAL,
+            Ipv4Addr::new(10, 1, 2, 3),
+            50002,
+            443,
+        ));
+        let c443 = conn(conntrack::TCP, LOCAL, REMOTE, 50000, 443);
+        let c22 = conn(conntrack::TCP, LOCAL, other, 50001, 22);
+        d.on_scan(&[established(c443), established(c22)], t(0), |_| Vec::new());
+        let s1 = d.take_summary(t(10));
+        assert_eq!(s1.interval_secs, 0); // first drain
+        assert_eq!((s1.new_tcp, s1.new_udp, s1.established), (4, 1, 2));
+        assert!(s1.by_dport.iter().any(|r| r.dport == 443 && r.new_tcp == 3));
+        assert!(s1.by_dport.iter().any(|r| r.dport == 53 && r.new_udp == 1));
+        // Counters reset; established snapshot remains until next scan.
+        let s2 = d.take_summary(t(70));
+        assert_eq!(s2.interval_secs, 60);
+        assert_eq!((s2.new_tcp, s2.new_udp), (0, 0));
+        assert_eq!(s2.established, 2);
     }
 
     #[test]

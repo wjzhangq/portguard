@@ -13,6 +13,7 @@ use crate::backend::{Backend, ChainCounters};
 use crate::conntrack::{self, Conn};
 use crate::procfs::{self, Protos};
 use crate::proto::*;
+use crate::rule_hits::RuleHits;
 use crate::samples::Samples;
 use crate::state::State;
 use crate::types::{Config, Mac, Mode, Net, PortConfig, Rule, SampleCtl};
@@ -103,6 +104,8 @@ pub struct Core<B: Backend, S: Sys> {
     pub samples: Arc<Mutex<Samples>>,
     /// Sampled access events waiting for the next remote report.
     pub access: Arc<Mutex<AccessLog>>,
+    /// Whitelist rule hit times for remote `stats_report`.
+    pub rule_hits: Arc<Mutex<RuleHits>>,
     pub open: BTreeMap<u16, Protos>,
     /// When each open port was first seen listening by this daemon.
     pub open_since: BTreeMap<u16, DateTime<Utc>>,
@@ -255,6 +258,7 @@ impl<B: Backend, S: Sys> Core<B, S> {
             sys,
             samples,
             access: Arc::new(Mutex::new(access)),
+            rule_hits: Arc::new(Mutex::new(RuleHits::new())),
             open,
             sampling_error: None,
             egress_error: None,
@@ -340,6 +344,16 @@ impl<B: Backend, S: Sys> Core<B, S> {
             a.sample_rate = sc.access_rate;
             let (cfg, open) = (&self.state.config, &self.open);
             a.retain_last(|p| open.contains_key(&p) || cfg.ports.contains_key(&p));
+        }
+        {
+            let mut wl = BTreeMap::new();
+            for (&port, pc) in &self.state.config.ports {
+                let targets: Vec<Target> = pc.whitelist.iter().map(target_of).collect();
+                if !targets.is_empty() {
+                    wl.insert(port, targets);
+                }
+            }
+            self.rule_hits.lock().unwrap().set_whitelist(wl);
         }
         let mut s = self.samples.lock().unwrap();
         s.gateways = gw;
@@ -892,12 +906,12 @@ impl<B: Backend, S: Sys> Core<B, S> {
         self.managed()
             .into_iter()
             .map(|port| {
-                let o = self.open.get(&port).copied();
+                let o = self.open.get(&port).cloned();
                 let pc = cfg.ports.get(&port);
                 PortRow {
                     port,
-                    tcp: o.is_some_and(|o| o.tcp),
-                    udp: o.is_some_and(|o| o.udp),
+                    tcp: o.as_ref().is_some_and(|o| o.tcp),
+                    udp: o.as_ref().is_some_and(|o| o.udp),
                     open: o.is_some(),
                     mode: cfg.port_mode(port),
                     whitelist: pc.map_or(0, |p| p.whitelist.len()),
@@ -952,6 +966,11 @@ impl<B: Backend, S: Sys> Core<B, S> {
                 unavailable: self.sampling_error.clone(),
             }
         });
+        let binds = self
+            .open
+            .get(&port)
+            .map(|o| o.binds.clone())
+            .unwrap_or_default();
         Ok(PortInfo {
             port,
             mode,
@@ -959,6 +978,7 @@ impl<B: Backend, S: Sys> Core<B, S> {
             protected: cfg.protected_ports.contains(&port),
             mac_only: pc.mac_only,
             open: self.open.contains_key(&port),
+            binds,
             sampling,
             whitelist: rows(&pc.whitelist),
             blacklist: rows(&pc.blacklist),
@@ -989,6 +1009,7 @@ pub fn proc_rows(owners: Vec<procfs::PortOwner>) -> Vec<ProcRow> {
                 cmdline: p.cmdline,
                 container: p.container,
                 via_proxy,
+                start_time: p.start_time,
             });
         }
     }

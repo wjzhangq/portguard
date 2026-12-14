@@ -267,6 +267,8 @@ pgctl samples [PORT]
 - 同一端口可有多条访问日志规则（例如 deny 的 IP 命中、MAC 命中、未命中），合计上限约为 `access_rate × 规则数`。
 - 仅在远程会话已建立（`welcome` 之后）时写入内存；断线期间不缓存。按 `(port, kind, ip, mac)` 聚合，每端口最多 `max_sources_per_port` 条，满时 LRU 淘汰。
 - 随每次 `stats_report` 批量上报，无服务端应答；发送中途失败时未发出的事件回灌后重试。
+- 同条件下 `stats_report.rule_hits` 记录白名单命中规则的最近放行时间，供服务端为规则续期（见 protocol.md 7.2）。
+- monitor 采样增量另以 `samples_events` 上报（不清空 `pgctl samples` 聚合）；另有 `sessions_report`、`egress_summary`、`sampling_health` 等遥测，见 protocol.md 7.8–7.11。
 
 ### 4.4.3 端口监听时间与最近访问
 

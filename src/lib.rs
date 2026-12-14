@@ -18,6 +18,7 @@ pub mod plan;
 pub mod procfs;
 pub mod proto;
 pub mod remote;
+pub mod rule_hits;
 pub mod samples;
 pub mod state;
 pub mod types;

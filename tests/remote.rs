@@ -37,6 +37,7 @@ impl Sys for FakeSys {
             Protos {
                 tcp: true,
                 udp: false,
+                binds: vec![],
             },
         )])
     }

@@ -1224,7 +1224,7 @@ mod tests {
         assert_eq!(u16::from_ne_bytes([b[4], b[5]]), NFNL_MSG_BATCH_BEGIN);
         assert_eq!(&b[18..20], &(NFNL_SUBSYS_NFTABLES as u16).to_be_bytes());
         let ty = u16::from_ne_bytes([b[24], b[25]]);
-        assert_eq!(ty, (NFNL_SUBSYS_NFTABLES as u16) << 8 | NFT_MSG_NEWTABLE);
+        assert_eq!(ty, ((NFNL_SUBSYS_NFTABLES as u16) << 8) | NFT_MSG_NEWTABLE);
         assert_eq!(b[36], NFPROTO_IPV4);
         let msgs = decode_msgs(&b);
         assert_eq!(msgs.len(), 3);

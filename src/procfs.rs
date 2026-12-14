@@ -10,11 +10,14 @@ use ipnet::Ipv4Net;
 
 use crate::types::{Mac, Net};
 
-/// Protocols a port is open on.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+/// Protocols a port is open on, plus non-loopback bind addresses.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Protos {
     pub tcp: bool,
     pub udp: bool,
+    /// Sorted unique IPv4 binds (IPv6 `::` and IPv4-mapped → `0.0.0.0` /
+    /// the mapped address). Empty when only pure IPv6 listens were seen.
+    pub binds: Vec<Ipv4Addr>,
 }
 
 /// True when a hex local address from /proc/net/{tcp,udp}{,6} is loopback only.
@@ -31,18 +34,41 @@ fn is_loopback(hex: &str) -> bool {
     }
 }
 
+/// IPv4 bind from a hex local address in /proc/net/{tcp,udp}{,6}.
+/// `::` and IPv4-mapped IPv6 become IPv4; other IPv6 addresses yield `None`.
+fn bind_v4(hex: &str) -> Option<Ipv4Addr> {
+    match hex.len() {
+        8 => {
+            let ip = u32::from_str_radix(hex, 16).ok()?;
+            Some(Ipv4Addr::from(ip.to_ne_bytes()))
+        }
+        32 => {
+            if hex.bytes().all(|b| b == b'0') {
+                Some(Ipv4Addr::UNSPECIFIED)
+            } else if let Some(rest) = hex.strip_prefix("0000000000000000FFFF0000") {
+                let ip = u32::from_str_radix(rest, 16).ok()?;
+                Some(Ipv4Addr::from(ip.to_ne_bytes()))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
 /// Parse one /proc/net/{tcp,udp}{,6} file. TCP: LISTEN (st=0A) sockets;
 /// UDP: unconnected sockets (remote address all zero). Sockets bound only
 /// to loopback are skipped because they cannot be reached from outside.
 pub fn parse_sockets(text: &str, tcp: bool) -> Vec<u16> {
     parse_socket_inodes(text, tcp)
         .into_iter()
-        .map(|(p, _)| p)
+        .map(|(p, _, _)| p)
         .collect()
 }
 
-/// Like `parse_sockets`, with the socket inode (column 10, 0 if missing).
-pub fn parse_socket_inodes(text: &str, tcp: bool) -> Vec<(u16, u64)> {
+/// Like `parse_sockets`, with the socket inode (column 10, 0 if missing)
+/// and optional IPv4 bind address.
+pub fn parse_socket_inodes(text: &str, tcp: bool) -> Vec<(u16, u64, Option<Ipv4Addr>)> {
     let mut out = Vec::new();
     for line in text.lines().skip(1) {
         let f: Vec<&str> = line.split_whitespace().collect();
@@ -66,7 +92,7 @@ pub fn parse_socket_inodes(text: &str, tcp: bool) -> Vec<(u16, u64)> {
         };
         if ok {
             let inode = f.get(9).and_then(|s| s.parse().ok()).unwrap_or(0);
-            out.push((port, inode));
+            out.push((port, inode, bind_v4(laddr)));
         }
     }
     out
@@ -116,9 +142,15 @@ fn local_port_range() -> (u16, u16) {
         .unwrap_or((32768, 60999))
 }
 
-/// Ports open for inbound traffic, with protocols. UDP sockets in the
-/// ephemeral range are skipped: they are almost always client sockets
-/// (e.g. DNS lookups) and would make the managed port set churn.
+fn push_bind(binds: &mut Vec<Ipv4Addr>, ip: Ipv4Addr) {
+    if let Err(i) = binds.binary_search(&ip) {
+        binds.insert(i, ip);
+    }
+}
+
+/// Ports open for inbound traffic, with protocols and bind addresses.
+/// UDP sockets in the ephemeral range are skipped: they are almost always
+/// client sockets (e.g. DNS lookups) and would make the managed port set churn.
 pub fn listening() -> BTreeMap<u16, Protos> {
     let (lo, hi) = local_port_range();
     let mut out: BTreeMap<u16, Protos> = BTreeMap::new();
@@ -131,7 +163,7 @@ pub fn listening() -> BTreeMap<u16, Protos> {
         let Ok(text) = fs::read_to_string(format!("/proc/net/{file}")) else {
             continue;
         };
-        for port in parse_sockets(&text, tcp) {
+        for (port, _, bind) in parse_socket_inodes(&text, tcp) {
             if !tcp && (lo..=hi).contains(&port) {
                 continue;
             }
@@ -140,6 +172,9 @@ pub fn listening() -> BTreeMap<u16, Protos> {
                 p.tcp = true;
             } else {
                 p.udp = true;
+            }
+            if let Some(ip) = bind {
+                push_bind(&mut p.binds, ip);
             }
         }
     }
@@ -257,6 +292,8 @@ pub struct ProcInfo {
     pub cmdline: String,
     /// 12-char short container ID, `None` for host processes.
     pub container: Option<String>,
+    /// Process start time (boot time + start ticks).
+    pub start_time: DateTime<Utc>,
 }
 
 /// Processes holding one listening socket.
@@ -367,9 +404,22 @@ pub fn fib_trie_has_ip(text: &str, ip: Ipv4Addr) -> bool {
     false
 }
 
-fn read_proc(pid: u32) -> Option<ProcInfo> {
+/// Boot time and clock ticks/sec shared by process start-time calculations.
+fn boot_hz() -> (i64, u64) {
+    let btime = fs::read_to_string("/proc/stat")
+        .ok()
+        .and_then(|t| parse_btime(&t))
+        .unwrap_or(0);
+    // SAFETY: sysconf has no preconditions.
+    let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
+    let hz = if hz > 0 { hz as u64 } else { 100 };
+    (btime, hz)
+}
+
+fn read_proc(pid: u32, btime: i64, hz: u64) -> Option<ProcInfo> {
     let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
     let (comm, ppid) = parse_stat(&stat)?;
+    let ticks = parse_stat_start(&stat).unwrap_or(0);
     let cmdline = fs::read(format!("/proc/{pid}/cmdline"))
         .map(|b| parse_cmdline(&b))
         .unwrap_or_default();
@@ -382,6 +432,7 @@ fn read_proc(pid: u32) -> Option<ProcInfo> {
         comm,
         cmdline,
         container,
+        start_time: start_time(ticks, btime, hz),
     })
 }
 
@@ -396,6 +447,7 @@ fn snapshot() -> Snapshot {
         procs: BTreeMap::new(),
         by_inode: BTreeMap::new(),
     };
+    let (btime, hz) = boot_hz();
     let Ok(dir) = fs::read_dir("/proc") else {
         return s;
     };
@@ -407,7 +459,7 @@ fn snapshot() -> Snapshot {
         else {
             continue;
         };
-        let Some(info) = read_proc(pid) else {
+        let Some(info) = read_proc(pid, btime, hz) else {
             continue; // exited meanwhile
         };
         s.procs.insert(pid, info);
@@ -454,7 +506,7 @@ fn socket_table(base: &str, skip_ephemeral: bool) -> BTreeMap<(u16, &'static str
         let Ok(text) = fs::read_to_string(format!("{base}/{file}")) else {
             continue;
         };
-        for (port, inode) in parse_socket_inodes(&text, proto == "tcp") {
+        for (port, inode, _) in parse_socket_inodes(&text, proto == "tcp") {
             if skip_ephemeral && proto == "udp" && (lo..=hi).contains(&port) {
                 continue;
             }
@@ -579,13 +631,7 @@ pub struct FoundProc {
 /// pid, at most `max` each; the bool is true when more were found.
 pub fn find_by_name(names: &[String], max: usize) -> Vec<(String, Vec<FoundProc>, bool)> {
     let mut hits: Vec<Vec<FoundProc>> = vec![Vec::new(); names.len()];
-    let btime = fs::read_to_string("/proc/stat")
-        .ok()
-        .and_then(|t| parse_btime(&t))
-        .unwrap_or(0);
-    // SAFETY: sysconf has no preconditions.
-    let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
-    let hz = if hz > 0 { hz as u64 } else { 100 };
+    let (btime, hz) = boot_hz();
     let mut pids: Vec<u32> = fs::read_dir("/proc")
         .map(|d| {
             d.flatten()
@@ -612,6 +658,7 @@ pub fn find_by_name(names: &[String], max: usize) -> Vec<(String, Vec<FoundProc>
         let container = fs::read_to_string(format!("/proc/{pid}/cgroup"))
             .ok()
             .and_then(|t| parse_cgroup_container(&t));
+        let st = start_time(ticks, btime, hz);
         let found = FoundProc {
             info: ProcInfo {
                 pid,
@@ -619,8 +666,9 @@ pub fn find_by_name(names: &[String], max: usize) -> Vec<(String, Vec<FoundProc>
                 comm,
                 cmdline: parse_cmdline(&raw),
                 container,
+                start_time: st,
             },
-            start_time: start_time(ticks, btime, hz),
+            start_time: st,
         };
         for i in idx {
             hits[i].push(found.clone());
@@ -751,21 +799,24 @@ docker0\tbad\t00000000\t0001\t0\t0\t0\t0000FFFF\t0\t0\t0\n";
     #[test]
     fn tcp6_line_inode() {
         let text = "  sl  local_address                         remote_address                        st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n   0: 00000000000000000000000000000000:1F90 00000000000000000000000000000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 4162646240 1 0000000000000000 100 0 0 10 0\n";
-        assert_eq!(parse_socket_inodes(text, true), vec![(8080, 4162646240)]);
+        assert_eq!(
+            parse_socket_inodes(text, true),
+            vec![(8080, 4162646240, Some(Ipv4Addr::UNSPECIFIED))]
+        );
     }
 
     #[test]
     fn socket_inodes_tcp_listen() {
         let text = "sl  local_address                         remote_address                        st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n1:   00000000:1F90 00000000:0000 0A 00000000:00000000 00:00000000 00000000 1000 0 12345 10 0\n";
         let ports = parse_socket_inodes(text, true);
-        assert_eq!(ports, vec![(8080, 12345)]);
+        assert_eq!(ports, vec![(8080, 12345, Some(Ipv4Addr::UNSPECIFIED))]);
     }
 
     #[test]
     fn socket_inodes_udp_unconnected() {
         let text = "sl  local_address                         remote_address                        st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n1:   00000000:0035 00000000:0000 07 00000000:00000000 00:00000000 00000000 1000 0 54321 10 0\n";
         let ports = parse_socket_inodes(text, false);
-        assert_eq!(ports, vec![(53, 54321)]);
+        assert_eq!(ports, vec![(53, 54321, Some(Ipv4Addr::UNSPECIFIED))]);
     }
 
     #[test]
@@ -780,6 +831,22 @@ docker0\tbad\t00000000\t0001\t0\t0\t0\t0000FFFF\t0\t0\t0\n";
         let text = "sl  local_address                         remote_address                        st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n1:   00000000:1F90 0100007F:54321 01 00000000:00000000 00:00000000 00000000 1000 0 12345 10 0\n";
         let ports = parse_socket_inodes(text, true);
         assert_eq!(ports, vec![]);
+    }
+
+    #[test]
+    fn socket_inodes_specific_v4_and_mapped() {
+        // 10.0.0.5:8080 little-endian hex, and ::ffff:192.0.2.1
+        let text = "sl  local_address                         remote_address                        st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n\
+1:   0500000A:1F90 00000000:0000 0A 00000000:00000000 00:00000000 00000000 1000 0 1 10 0\n\
+2:   0000000000000000FFFF0000010200C0:1F91 00000000000000000000000000000000:0000 0A 00000000:00000000 00:00000000 00000000 0 0 2 1 0\n";
+        let v = parse_socket_inodes(text, true);
+        assert_eq!(
+            v,
+            vec![
+                (8080, 1, Some(Ipv4Addr::new(10, 0, 0, 5))),
+                (8081, 2, Some(Ipv4Addr::new(192, 0, 2, 1))),
+            ]
+        );
     }
 
     #[test]

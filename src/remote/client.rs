@@ -53,7 +53,7 @@ pub type SshState = std::result::Result<Arc<SshAudit>, String>;
 #[derive(Debug)]
 pub enum ToClient {
     /// A local op already appended to the store; sent if connected.
-    Op(Op),
+    Op(Box<Op>),
     /// Listening set or local policy changed: send a `ports_report`.
     PortsChanged,
     /// An `event` to report; dropped while disconnected.
@@ -255,6 +255,17 @@ pub(crate) fn interfaces() -> Vec<Interface> {
         .collect()
 }
 
+/// Detected + configured gateway MACs and Docker bridge nets (string form).
+pub(crate) fn topology_of<B: Backend, S: Sys>(c: &Core<B, S>) -> (Vec<String>, Vec<String>) {
+    let mut gw = c.sys.gateway_macs();
+    gw.extend(c.state.config.gateway_macs.iter().copied());
+    gw.sort();
+    gw.dedup();
+    let gateway_macs = gw.iter().map(|m| m.to_string()).collect();
+    let docker_nets = c.sys.docker_nets().iter().map(|n| n.to_string()).collect();
+    (gateway_macs, docker_nets)
+}
+
 fn local_ip(ws: &Ws) -> String {
     let addr = match ws.get_ref() {
         MaybeTlsStream::Plain(s) => s.local_addr(),
@@ -301,8 +312,8 @@ struct Sess<B: Backend, S: Sys> {
     egress_sent: u64,
     /// Send pending SSH events at this time (merges bursts).
     ssh_due: Option<Instant>,
-    /// (port, proto, pid) set of the last `procs_report`.
-    procs_last: Option<Vec<(u16, String, u32)>>,
+    /// (port, proto, pid, start_time) set of the last `procs_report`.
+    procs_last: Option<Vec<ProcKey>>,
     /// (port, last_access_at) pairs of the last `ports_report`.
     access_last: AccessKey,
     upgrade: Arc<super::upgrade::Upgrade>,
@@ -316,6 +327,9 @@ type AccessKey = Vec<(
     u16,
     Option<(chrono::DateTime<chrono::Utc>, std::net::Ipv4Addr)>,
 )>;
+
+/// Identity of one process row in `procs_report` change detection.
+type ProcKey = (u16, String, u32, chrono::DateTime<chrono::Utc>);
 
 fn access_key(rep: &PortsReport) -> AccessKey {
     rep.ports
@@ -380,6 +394,10 @@ where
                 })
                 .unwrap_or_default();
             let ssh_last_seq = ssh.as_ref().map_or(0, |a| a.log.lock().unwrap().last_seq());
+            let sampling_ok = c.sampling_error.is_none() && c.state.nflog_group.is_some();
+            let access_ok = sampling_ok && c.state.config.sample.access_rate > 0;
+            let egress_ok = c.egress_error.is_none() && c.state.config.egress.enabled;
+            let (gateway_macs, docker_nets) = topology_of(&c);
             Hello {
                 mac,
                 ssh_last_seq,
@@ -389,24 +407,28 @@ where
                 hostname: read_trim("/proc/sys/kernel/hostname"),
                 client_ip,
                 interfaces,
+                gateway_macs,
+                docker_nets,
                 machine_id: read_trim("/etc/machine-id"),
                 boot_id: boot_id(),
                 kernel: read_trim("/proc/sys/kernel/osrelease"),
                 revision: s.state.revision,
                 last_seq: s.state.last_seq,
                 capabilities: Capabilities {
-                    sampling: c.sampling_error.is_none() && c.state.nflog_group.is_some(),
+                    sampling: sampling_ok,
                     sampling_unavailable: c.sampling_error.clone(),
                     nflog_group: c.state.nflog_group,
                     conntrack: true,
-                    rule_hits: false,
+                    rule_hits: access_ok,
                     procs_report: true,
                     ssh_audit: ssh.is_ok(),
                     ssh_audit_unavailable: ssh.as_ref().err().cloned(),
-                    access_events: c.sampling_error.is_none()
-                        && c.state.nflog_group.is_some()
-                        && c.state.config.sample.access_rate > 0,
-                    egress_events: c.egress_error.is_none() && c.state.config.egress.enabled,
+                    access_events: access_ok,
+                    samples_events: sampling_ok,
+                    sessions_report: true,
+                    egress_events: egress_ok,
+                    egress_summary: egress_ok,
+                    sampling_health: true,
                     upgrade: up_ok,
                     upgrade_unavailable: up_why,
                 },
@@ -563,10 +585,15 @@ where
             self.stats_every = Duration::from_secs(w.stats_interval_secs.max(5));
         }
         tracing::info!(client_id = %w.client_id, acked_seq = w.acked_seq, ssh_acked_seq = w.ssh_acked_seq, snapshot = w.snapshot_required, "welcome");
-        {
-            let access = self.core.lock().unwrap().access.clone();
-            blocking(move || access.lock().unwrap().set_live(true)).await;
-        }
+        let (access, samples) = {
+            let c = self.core.lock().unwrap();
+            (c.access.clone(), c.samples.clone())
+        };
+        blocking(move || {
+            access.lock().unwrap().set_live(true);
+            samples.lock().unwrap().set_live(true);
+        })
+        .await;
         self.ssh_sent = w.ssh_acked_seq;
         if let Ok(a) = self.ssh.clone() {
             let acked = w.ssh_acked_seq;
@@ -891,7 +918,7 @@ where
                 .into_iter()
                 .filter_map(|port| {
                     let i = c.port_info(port).ok()?;
-                    let o = c.open.get(&port).copied();
+                    let o = c.open.get(&port);
                     Some(PortReportRow {
                         port,
                         tcp: o.is_some_and(|o| o.tcp),
@@ -903,6 +930,7 @@ where
                         mac_only: i.mac_only,
                         whitelist: i.whitelist.len(),
                         blacklist: i.blacklist.len(),
+                        binds: i.binds,
                         sampling: i.sampling,
                         listen_since: i.listen_since,
                         last_access_at: i.last_access_at,
@@ -937,8 +965,8 @@ where
         self.ports_report().await
     }
 
-    /// `procs_report` (protocol.md 7.4): sent when the (port, proto, pid)
-    /// set changed since the last one, or always when `force`.
+    /// `procs_report` (protocol.md 7.4): sent when the (port, proto, pid,
+    /// start_time) set changed since the last one, or always when `force`.
     async fn procs_report(&mut self, force: bool) -> Result<()> {
         let core = self.core.clone();
         let (rep, key) = blocking(move || {
@@ -946,9 +974,9 @@ where
             let open: std::collections::BTreeSet<u16> = c.open.keys().copied().collect();
             let mut procs = crate::ops::proc_rows(c.sys.owners(None));
             procs.retain(|r| open.contains(&r.port));
-            let key: Vec<(u16, String, u32)> = procs
+            let key: Vec<ProcKey> = procs
                 .iter()
-                .map(|r| (r.port, r.proto.clone(), r.pid))
+                .map(|r| (r.port, r.proto.clone(), r.pid, r.start_time))
                 .collect();
             let truncated = procs.len() > msg::MAX_PROCS;
             procs.truncate(msg::MAX_PROCS);
@@ -1009,23 +1037,126 @@ where
 
     async fn stats_report(&mut self) -> Result<()> {
         let core = self.core.clone();
-        let stats = blocking(move || core.lock().unwrap().stats(None)).await;
-        match stats {
-            Ok(stats) => {
-                self.send(&Envelope::new(
-                    "stats_report",
-                    StatsReport {
-                        boot_id: boot_id(),
-                        stats,
-                    },
-                ))
-                .await
-            }
+        let report = blocking(move || {
+            let c = core.lock().unwrap();
+            let stats = c.stats(None)?;
+            let rule_hits = c
+                .rule_hits
+                .lock()
+                .unwrap()
+                .take()
+                .into_iter()
+                .map(|h| msg::RuleHitRow {
+                    port: h.port,
+                    kind: h.kind.to_string(),
+                    target: h.target,
+                    last_hit: h.last_hit,
+                })
+                .collect();
+            Ok::<_, anyhow::Error>(StatsReport {
+                boot_id: boot_id(),
+                stats,
+                rule_hits,
+            })
+        })
+        .await;
+        match report {
+            Ok(rep) => self.send(&Envelope::new("stats_report", rep)).await,
             Err(e) => {
                 tracing::warn!("reading counters for stats_report: {e:#}");
                 Ok(())
             }
         }
+    }
+
+    /// Drain monitor sample deltas and send them in chunks (like access_events).
+    async fn samples_events(&mut self) -> Result<()> {
+        let samples = self.core.lock().unwrap().samples.clone();
+        let samples2 = samples.clone();
+        let (mut dropped, events) = blocking(move || samples.lock().unwrap().take()).await;
+        if events.is_empty() && dropped == 0 {
+            return Ok(());
+        }
+        tracing::debug!(count = events.len(), dropped, "sending samples_events");
+        let mut rest = events;
+        while !rest.is_empty() || dropped > 0 {
+            let at = rest.len().min(msg::MAX_SAMPLES_EVENTS);
+            let chunk: Vec<_> = rest.drain(..at).collect();
+            let batch = msg::SamplesEvents {
+                dropped: std::mem::take(&mut dropped),
+                events: chunk,
+            };
+            if let Err(e) = self
+                .send(&Envelope::new("samples_events", batch.clone()))
+                .await
+            {
+                let put_back = batch.dropped;
+                let mut unsent = batch.events;
+                unsent.append(&mut rest);
+                blocking(move || samples2.lock().unwrap().merge(put_back, unsent)).await;
+                return Err(e);
+            }
+            if rest.is_empty() {
+                return Ok(());
+            }
+        }
+        Ok(())
+    }
+
+    /// Inbound conntrack summary for listening ports.
+    async fn sessions_report(&mut self) -> Result<()> {
+        let core = self.core.clone();
+        let rep = blocking(move || {
+            let c = core.lock().unwrap();
+            let listening: std::collections::BTreeSet<u16> = c.open.keys().copied().collect();
+            let local = crate::procfs::local_ipv4();
+            let conns = crate::conntrack::list_with_state().unwrap_or_default();
+            msg::SessionsReport {
+                ports: crate::conntrack::summarize_sessions(&conns, &listening, &local),
+            }
+        })
+        .await;
+        self.send(&Envelope::new("sessions_report", rep)).await
+    }
+
+    /// Outbound NEW / established summary since the previous drain.
+    async fn egress_summary(&mut self) -> Result<()> {
+        let egress = self.core.lock().unwrap().egress.clone();
+        let enabled = blocking(move || {
+            let d = egress.lock().unwrap();
+            d.config().enabled
+        })
+        .await;
+        if !enabled {
+            return Ok(());
+        }
+        let egress = self.core.lock().unwrap().egress.clone();
+        let summary = blocking(move || {
+            let mut d = egress.lock().unwrap();
+            d.take_summary(chrono::Utc::now())
+        })
+        .await;
+        self.send(&Envelope::new("egress_summary", summary)).await
+    }
+
+    /// NFLOG / access-log health for this stats interval.
+    async fn sampling_health(&mut self) -> Result<()> {
+        let core = self.core.clone();
+        let health = blocking(move || {
+            let c = core.lock().unwrap();
+            let overruns = c.access.lock().unwrap().take_overruns();
+            let access_rate = c.state.config.sample.access_rate;
+            let available = c.sampling_error.is_none() && c.state.nflog_group.is_some();
+            msg::SamplingHealth {
+                available,
+                nflog_group: c.state.nflog_group,
+                access_rate,
+                access_events_enabled: available && access_rate > 0,
+                overruns,
+            }
+        })
+        .await;
+        self.send(&Envelope::new("sampling_health", health)).await
     }
 
     /// Drain sampled access events (protocol.md 7.6) and send them in
@@ -1134,7 +1265,7 @@ where
                     return Err(anyhow!("no data from server for {}s", READ_DEADLINE.as_secs()));
                 }
                 m = rx.recv() => match m {
-                    Some(ToClient::Op(op)) => self.send_op(op).await?,
+                    Some(ToClient::Op(op)) => self.send_op(*op).await?,
                     Some(ToClient::PortsChanged) => self.ports_report().await?,
                     Some(ToClient::Event(ev)) => self.send(&Envelope::new("event", ev)).await?,
                     Some(ToClient::Shutdown(reason, done)) => {
@@ -1156,7 +1287,11 @@ where
                 _ = stats.tick() => {
                     self.stats_report().await?;
                     self.access_events().await?;
+                    self.samples_events().await?;
+                    self.sessions_report().await?;
                     self.egress_events().await?;
+                    self.egress_summary().await?;
+                    self.sampling_health().await?;
                     self.ports_report_if_accessed().await?;
                 }
                 _ = ports.tick() => self.ports_report().await?,
@@ -1255,8 +1390,12 @@ async fn run<B, S>(
                 .await;
                 egress_sent = s.egress_sent;
                 {
-                    let access = s.core.lock().unwrap().access.clone();
+                    let (access, samples) = {
+                        let c = s.core.lock().unwrap();
+                        (c.access.clone(), c.samples.clone())
+                    };
                     access.lock().unwrap().set_live(false);
+                    samples.lock().unwrap().set_live(false);
                 }
                 if let Err(e) = r {
                     tracing::warn!("remote session ended: {e:#}");

@@ -32,7 +32,7 @@ impl std::fmt::Display for ListKind {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Target {
     Ip(Net),
@@ -349,6 +349,9 @@ pub struct PortInfo {
     pub protected: bool,
     pub mac_only: bool,
     pub open: bool,
+    /// Non-loopback IPv4 bind addresses (`0.0.0.0` = all interfaces).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub binds: Vec<Ipv4Addr>,
     /// `None` when sampling does not apply (not monitor mode).
     pub sampling: Option<SampleState>,
     pub whitelist: Vec<RuleRow>,
@@ -387,6 +390,8 @@ pub struct ProcRow {
     pub cmdline: String,
     pub container: Option<String>,
     pub via_proxy: bool,
+    /// Process start time (RFC 3339 UTC); with `pid`, uniquely identifies an instance.
+    pub start_time: DateTime<Utc>,
 }
 
 impl Response {
@@ -409,5 +414,31 @@ impl Response {
             code: Some(code),
             ..Self::err(e)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn proc_row_serde_includes_start_time() {
+        let t: DateTime<Utc> = "2026-12-09T08:00:00Z".parse().unwrap();
+        let row = ProcRow {
+            port: 80,
+            proto: "tcp".into(),
+            pid: 1,
+            ppid: 0,
+            name: "nginx".into(),
+            cmdline: "nginx".into(),
+            container: None,
+            via_proxy: false,
+            start_time: t,
+        };
+        let v = serde_json::to_value(&row).unwrap();
+        assert_eq!(v["start_time"], "2026-12-09T08:00:00Z");
+        let back: ProcRow = serde_json::from_value(v).unwrap();
+        assert_eq!(back.start_time, t);
+        assert_eq!(back.pid, 1);
     }
 }
