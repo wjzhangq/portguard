@@ -180,6 +180,7 @@ sample:
   access_rate: 5                # 访问事件每条规则限速；0 = 关闭；需配置 server
 server:                         # 远程管理服务端（可选），不配置则不连接
   url: wss://pg.example.com/ws
+  insecure: true                # 跳过证书校验（自签名证书时使用）
 
 ports:
   22:
