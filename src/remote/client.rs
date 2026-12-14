@@ -1061,7 +1061,29 @@ where
         })
         .await;
         match report {
-            Ok(rep) => self.send(&Envelope::new("stats_report", rep)).await,
+            Ok(rep) => {
+                if let Err(e) = self.send(&Envelope::new("stats_report", rep.clone())).await {
+                    if !rep.rule_hits.is_empty() {
+                        let core = self.core.clone();
+                        let put_back: Vec<_> = rep
+                            .rule_hits
+                            .into_iter()
+                            .map(|h| crate::rule_hits::RuleHit {
+                                port: h.port,
+                                kind: "whitelist",
+                                target: h.target,
+                                last_hit: h.last_hit,
+                            })
+                            .collect();
+                        blocking(move || {
+                            core.lock().unwrap().rule_hits.lock().unwrap().merge(put_back)
+                        })
+                        .await;
+                    }
+                    return Err(e);
+                }
+                Ok(())
+            }
             Err(e) => {
                 tracing::warn!("reading counters for stats_report: {e:#}");
                 Ok(())
@@ -1106,28 +1128,35 @@ where
     /// Inbound conntrack summary for listening ports.
     async fn sessions_report(&mut self) -> Result<()> {
         let core = self.core.clone();
-        let rep = blocking(move || {
+        // Snapshot under the Core lock, then dump conntrack without holding it.
+        let (listening, local) = blocking(move || {
             let c = core.lock().unwrap();
             let listening: std::collections::BTreeSet<u16> = c.open.keys().copied().collect();
-            let local = crate::procfs::local_ipv4();
-            let conns = crate::conntrack::list_with_state().unwrap_or_default();
-            msg::SessionsReport {
-                ports: crate::conntrack::summarize_sessions(&conns, &listening, &local),
-            }
+            (listening, crate::procfs::local_ipv4())
         })
         .await;
+        let conns = match blocking(crate::conntrack::list_with_state).await {
+            Ok(c) => c,
+            Err(e) => {
+                tracing::warn!("sessions_report: conntrack dump failed: {e:#}");
+                return Ok(());
+            }
+        };
+        let rep = msg::SessionsReport {
+            ports: crate::conntrack::summarize_sessions(&conns, &listening, &local),
+        };
         self.send(&Envelope::new("sessions_report", rep)).await
     }
 
     /// Outbound NEW / established summary since the previous drain.
     async fn egress_summary(&mut self) -> Result<()> {
-        let egress = self.core.lock().unwrap().egress.clone();
-        let enabled = blocking(move || {
-            let d = egress.lock().unwrap();
-            d.config().enabled
+        let core = self.core.clone();
+        let ok = blocking(move || {
+            let c = core.lock().unwrap();
+            c.egress_error.is_none() && c.state.config.egress.enabled
         })
         .await;
-        if !enabled {
+        if !ok {
             return Ok(());
         }
         let egress = self.core.lock().unwrap().egress.clone();

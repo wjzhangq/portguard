@@ -182,9 +182,11 @@ fn tuple_attrs(c: &Conn) -> Attrs {
 
 /// Summarize inbound sessions to listening ports.
 ///
-/// A connection counts when its destination port is listening, it is not
-/// local (`Conn::is_local`), and its destination is one of `local_ips`
-/// (or `local_ips` is empty, which skips the address check — for tests).
+/// A connection counts when its destination port is listening, the source is
+/// not a local address (loopback, `src == dst`, or `src` in `local_ips`), and
+/// the destination is one of `local_ips`. When `local_ips` is empty, no
+/// connections are counted (only zero rows for listening ports) — callers
+/// must supply host addresses for a meaningful report.
 pub fn summarize_sessions(
     conns: &[(Conn, Option<u8>)],
     listening: &BTreeSet<u16>,
@@ -198,10 +200,12 @@ pub fn summarize_sessions(
     }
     let mut by_port: BTreeMap<u16, Acc> = BTreeMap::new();
     for (c, state) in conns {
-        if !listening.contains(&c.dport) || c.is_local() {
-            continue;
-        }
-        if !local_ips.is_empty() && !local_ips.contains(&c.dst) {
+        if local_ips.is_empty()
+            || !listening.contains(&c.dport)
+            || c.is_local()
+            || local_ips.contains(&c.src)
+            || !local_ips.contains(&c.dst)
+        {
             continue;
         }
         let acc = by_port.entry(c.dport).or_default();
@@ -385,5 +389,41 @@ mod tests {
             (v[2].port, v[2].tcp_established, v[2].udp, v[2].sources),
             (80, 0, 0, 0)
         );
+    }
+
+    #[test]
+    fn sessions_exclude_host_to_host_and_empty_local() {
+        let local = Ipv4Addr::new(10, 0, 0, 1);
+        let other_local = Ipv4Addr::new(10, 0, 0, 2);
+        let remote = Ipv4Addr::new(203, 0, 113, 9);
+        let listening = BTreeSet::from([80]);
+        let conns = vec![
+            (
+                Conn {
+                    proto: TCP,
+                    src: other_local,
+                    dst: local,
+                    sport: 40000,
+                    dport: 80,
+                },
+                Some(TCP_ESTABLISHED),
+            ),
+            (
+                Conn {
+                    proto: TCP,
+                    src: remote,
+                    dst: local,
+                    sport: 40001,
+                    dport: 80,
+                },
+                Some(TCP_ESTABLISHED),
+            ),
+        ];
+        let locals = [local, other_local];
+        let v = summarize_sessions(&conns, &listening, &locals);
+        assert_eq!((v[0].tcp_established, v[0].sources), (1, 1));
+
+        let empty = summarize_sessions(&conns, &listening, &[]);
+        assert_eq!((empty[0].tcp_established, empty[0].sources), (0, 0));
     }
 }

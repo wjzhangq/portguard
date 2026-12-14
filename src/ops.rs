@@ -346,9 +346,16 @@ impl<B: Backend, S: Sys> Core<B, S> {
             a.retain_last(|p| open.contains_key(&p) || cfg.ports.contains_key(&p));
         }
         {
+            // Only targets that are actually installed: mac_only deny ports
+            // never install IP whitelist entries.
             let mut wl = BTreeMap::new();
             for (&port, pc) in &self.state.config.ports {
-                let targets: Vec<Target> = pc.whitelist.iter().map(target_of).collect();
+                let targets: Vec<Target> = pc
+                    .whitelist
+                    .iter()
+                    .filter(|r| !(pc.mac_only && r.is_ip()))
+                    .map(target_of)
+                    .collect();
                 if !targets.is_empty() {
                     wl.insert(port, targets);
                 }

@@ -66,6 +66,21 @@ impl RuleHits {
             })
             .collect()
     }
+
+    /// Put back hits that could not be sent. Keeps the later `last_hit` when
+    /// the same `(port, target)` already exists.
+    pub fn merge(&mut self, hits: Vec<RuleHit>) {
+        for h in hits {
+            self.hits
+                .entry((h.port, h.target))
+                .and_modify(|t| {
+                    if h.last_hit > *t {
+                        *t = h.last_hit;
+                    }
+                })
+                .or_insert(h.last_hit);
+        }
+    }
 }
 
 fn target_matches(t: Target, ip: Ipv4Addr, mac: Option<Mac>) -> bool {
@@ -128,5 +143,26 @@ mod tests {
         e.kind = LogKind::WhitelistMiss;
         h.record(&e, t0());
         assert!(h.take().is_empty());
+    }
+
+    #[test]
+    fn merge_keeps_later_hit() {
+        let ip: Net = "10.0.0.1".parse().unwrap();
+        let mut h = RuleHits::new();
+        h.merge(vec![RuleHit {
+            port: 22,
+            kind: "whitelist",
+            target: Target::Ip(ip),
+            last_hit: t0(),
+        }]);
+        h.merge(vec![RuleHit {
+            port: 22,
+            kind: "whitelist",
+            target: Target::Ip(ip),
+            last_hit: t0() + chrono::Duration::seconds(5),
+        }]);
+        let v = h.take();
+        assert_eq!(v.len(), 1);
+        assert_eq!(v[0].last_hit, t0() + chrono::Duration::seconds(5));
     }
 }
