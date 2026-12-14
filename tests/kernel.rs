@@ -48,6 +48,8 @@ fn kernel_apply_diff_and_failure() {
     assert!(s.contains("aa:bb:cc:dd:ee:ff"));
     assert!(s.contains("203.0.113.7 timeout"));
     assert!(s.contains("jump p3306"));
+    assert!(s.contains("hook prerouting"), "{s}");
+    assert!(s.contains("fib daddr type unicast accept"), "{s}");
 
     // Same shape: element diff only.
     let d = plan("ports:\n  3306: {mode: deny, whitelist: [{ip: 10.0.1.0/24}]}\n  5900: {mode: deny, mac_only: true}\n  8080: {mode: allow}\n");
@@ -85,6 +87,80 @@ fn kernel_nflog_picks_free_group() {
     assert_eq!(g2, 102);
     let e = Listener::bind_any(100, 3).err().unwrap().to_string();
     assert!(e.contains("all in use"), "{e}");
+}
+
+fn sh(cmd: &str) -> bool {
+    Command::new("sh")
+        .args(["-c", cmd])
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+/// Kills the client namespace holder on drop.
+struct Child(std::process::Child);
+
+impl Drop for Child {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+#[test]
+fn kernel_dnat_published_port_is_filtered() {
+    if std::env::var("PORTGUARD_NETNS_TEST").as_deref() != Ok("1") {
+        eprintln!("skipped: set PORTGUARD_NETNS_TEST=1 and run under unshare -n");
+        return;
+    }
+    let _guard = table_lock();
+    // A client in its own namespace reaches this one over a veth pair. Port
+    // 18080 is DNATed like `docker run -p 18080:80` to a listener on another
+    // local address, so the input hook would only ever see port 80.
+    let client = Child(
+        Command::new("unshare")
+            .args(["-n", "sleep", "60"])
+            .spawn()
+            .unwrap(),
+    );
+    let pid = client.0.id();
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    let c = |cmd: &str| format!("nsenter -t {pid} -n sh -c '{cmd}'");
+    assert!(sh(&format!(
+        "ip link set lo up && \
+         ip link add pgv0 type veth peer name pgv1 netns {pid} && \
+         ip addr add 10.99.0.1/24 dev pgv0 && ip link set pgv0 up && \
+         ip addr add 10.98.0.2/32 dev lo && \
+         {} && \
+         nft add table ip pgtest_nat && \
+         nft add chain ip pgtest_nat pre '{{ type nat hook prerouting priority dstnat; }}' && \
+         nft add rule ip pgtest_nat pre tcp dport 18080 dnat to 10.98.0.2:80",
+        c("ip link set lo up && ip addr add 10.99.0.2/24 dev pgv1 && ip link set pgv1 up")
+    )));
+    let _listener = std::net::TcpListener::bind("10.98.0.2:80").unwrap();
+    let connect = || {
+        sh(&c(
+            "timeout 2 bash -c \"exec 3<>/dev/tcp/10.99.0.1/18080\" 2>/dev/null",
+        ))
+    };
+    assert!(connect(), "DNAT path works without portguard");
+
+    let mut b = NftBackend::new().unwrap();
+    b.apply(&plan("ports:\n  18080: {mode: deny}\n"), Utc::now())
+        .unwrap();
+    assert!(!connect(), "deny must block the published port before DNAT");
+    let dropped = portguard::backend::read_counters().unwrap()[&18080].miss;
+    assert!(dropped > 0, "drop is counted on the host port");
+
+    b.apply(
+        &plan("ports:\n  18080: {mode: deny, whitelist: [{ip: 10.99.0.2}]}\n"),
+        Utc::now(),
+    )
+    .unwrap();
+    assert!(connect(), "whitelisted source reaches the published port");
+
+    b.destroy().unwrap();
+    sh("nft delete table ip pgtest_nat");
 }
 
 /// Full-table replace with `n` deny ports, each with an IP and a MAC entry.

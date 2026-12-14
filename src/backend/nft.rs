@@ -15,6 +15,11 @@ pub const TABLE: &str = "portguard";
 /// Log prefix `pg:<port>:<kind>`: `a` / `b` monitor samples (accepted /
 /// blacklisted), `x` blacklist drop, `w` whitelist accept, `m` whitelist miss.
 pub const LOG_PREFIX: &str = "pg:";
+/// Base chain. It hooks prerouting so Docker `-p` ports are judged on the
+/// host port before the nat table DNATs them to a container (dstnat is -100),
+/// and after conntrack (-200) so `ct state` is set.
+const BASE_CHAIN: &str = "prerouting";
+const BASE_PRIORITY: i32 = -150;
 const NFT_META_IIFTYPE: u32 = 8;
 const ARPHRD_ETHER: u16 = 1;
 
@@ -211,9 +216,9 @@ pub fn full_batch(plan: &Plan, now: DateTime<Utc>) -> Vec<Msg> {
     ];
     msgs.push(Msg::new_chain(
         TABLE,
-        "input",
-        nl::NF_INET_LOCAL_IN,
-        0,
+        BASE_CHAIN,
+        nl::NF_INET_PRE_ROUTING,
+        BASE_PRIORITY,
         nl::NF_ACCEPT,
     ));
     for (i, (&port, pp)) in plan.ports.iter().enumerate() {
@@ -240,10 +245,15 @@ pub fn full_batch(plan: &Plan, now: DateTime<Utc>) -> Vec<Msg> {
     let lo = ex::meta(nl::NFT_META_IIF)
         .append(ex::cmp(nl::NFT_CMP_EQ, &lo_index().to_ne_bytes()))
         .append(ex::verdict(nl::NF_ACCEPT));
-    msgs.push(rule("input", lo, "iif lo"));
+    msgs.push(rule(BASE_CHAIN, lo, "iif lo"));
+    // Traffic routed on to another host is not inbound access to this host.
+    let routed = ex::fib_daddr_type()
+        .append(ex::cmp(nl::NFT_CMP_EQ, &nl::RTN_UNICAST.to_ne_bytes()))
+        .append(ex::verdict(nl::NF_ACCEPT));
+    msgs.push(rule(BASE_CHAIN, routed, "fib daddr type unicast"));
     let est = ex::ct_state_any(nl::CT_STATE_ESTABLISHED | nl::CT_STATE_RELATED)
         .append(ex::verdict(nl::NF_ACCEPT));
-    msgs.push(rule("input", est, "ct state established,related"));
+    msgs.push(rule(BASE_CHAIN, est, "ct state established,related"));
     for &port in plan.ports.keys() {
         for (proto, name) in [(6u8, "tcp"), (17u8, "udp")] {
             let e = ex::meta(nl::NFT_META_L4PROTO)
@@ -252,7 +262,7 @@ pub fn full_batch(plan: &Plan, now: DateTime<Utc>) -> Vec<Msg> {
                 .append(ex::cmp(nl::NFT_CMP_EQ, &port.to_be_bytes()))
                 .append(ex::ct_state_any(nl::CT_STATE_NEW))
                 .append(ex::jump(&format!("p{port}")));
-            msgs.push(rule("input", e, &format!("{name} dport {port}")));
+            msgs.push(rule(BASE_CHAIN, e, &format!("{name} dport {port}")));
         }
     }
     msgs
@@ -428,8 +438,39 @@ mod tests {
         assert!(w.contains(&"set portguard/p3306_allow_ip"));
         assert!(w.contains(&"set portguard/p22_block_ip"));
         assert!(w.contains(&"rule p3306: ip saddr"));
-        assert!(w.contains(&"rule input: tcp dport 3306"));
-        assert!(w.contains(&"rule input: udp dport 22"));
+        assert!(w.contains(&"rule prerouting: tcp dport 3306"));
+        assert!(w.contains(&"rule prerouting: udp dport 22"));
+        let base: Vec<&str> = w
+            .iter()
+            .copied()
+            .filter(|s| s.starts_with("rule prerouting:"))
+            .take(3)
+            .collect();
+        assert_eq!(
+            base,
+            [
+                "rule prerouting: iif lo",
+                "rule prerouting: fib daddr type unicast",
+                "rule prerouting: ct state established,related"
+            ]
+        );
+    }
+
+    #[test]
+    fn base_chain_hooks_prerouting_before_dnat() {
+        let m = full_batch(&plan("ports: {}"), now());
+        let c = m
+            .iter()
+            .find(|m| m.ty == nl::NFT_MSG_NEWCHAIN && m.what.ends_with("/prerouting"))
+            .expect("base chain");
+        let a = nl::parse_attrs(&c.attrs.0);
+        let hook = nl::parse_attrs(nl::attr(&a, nl::NFTA_CHAIN_HOOK).unwrap());
+        assert_eq!(
+            nl::attr_be32(&hook, nl::NFTA_HOOK_HOOKNUM),
+            Some(nl::NF_INET_PRE_ROUTING)
+        );
+        let prio = nl::attr_be32(&hook, nl::NFTA_HOOK_PRIORITY).unwrap() as i32;
+        assert!(prio > -200 && prio < -100, "priority {prio}");
     }
 
     #[test]

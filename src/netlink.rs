@@ -136,6 +136,7 @@ pub const NFTA_HOOK_HOOKNUM: u16 = 1;
 pub const NFTA_HOOK_PRIORITY: u16 = 2;
 
 // enum nf_inet_hooks
+pub const NF_INET_PRE_ROUTING: u32 = 0;
 pub const NF_INET_LOCAL_IN: u32 = 1;
 
 // enum nft_rule_attributes
@@ -520,6 +521,13 @@ pub const NFTA_LIMIT_RATE: u16 = 1;
 pub const NFTA_LIMIT_UNIT: u16 = 2;
 pub const NFTA_LIMIT_BURST: u16 = 3;
 pub const NFTA_LIMIT_TYPE: u16 = 4;
+pub const NFTA_FIB_DREG: u16 = 1;
+pub const NFTA_FIB_RESULT: u16 = 2;
+pub const NFTA_FIB_FLAGS: u16 = 3;
+pub const NFT_FIB_RESULT_ADDRTYPE: u32 = 3;
+pub const NFTA_FIB_F_DADDR: u32 = 1 << 1;
+// Route types (rtnetlink RTN_*), the value `fib ... type` loads.
+pub const RTN_UNICAST: u32 = 1;
 
 pub mod ex {
     use super::*;
@@ -531,6 +539,18 @@ pub mod ex {
                 Attrs::new()
                     .be32(NFTA_META_KEY, key)
                     .be32(NFTA_META_DREG, NFT_REG_1),
+            ),
+        )
+    }
+    /// reg1 = route type of the destination address (`fib daddr type`).
+    pub fn fib_daddr_type() -> Attrs {
+        expr(
+            "fib",
+            Some(
+                Attrs::new()
+                    .be32(NFTA_FIB_DREG, NFT_REG_1)
+                    .be32(NFTA_FIB_RESULT, NFT_FIB_RESULT_ADDRTYPE)
+                    .be32(NFTA_FIB_FLAGS, NFTA_FIB_F_DADDR),
             ),
         )
     }
@@ -1177,6 +1197,23 @@ mod tests {
         let imm = parse_attrs(attr(&data(4), NFTA_IMMEDIATE_DATA).unwrap());
         let verdict = parse_attrs(attr(&imm, NFTA_DATA_VERDICT).unwrap());
         assert_eq!(attr_be32(&verdict, NFTA_VERDICT_CODE), Some(NF_ACCEPT));
+    }
+
+    #[test]
+    fn fib_daddr_type_expr() {
+        let fib = ex::fib_daddr_type();
+        let list = parse_attrs(&fib.0);
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].0, NFTA_LIST_ELEM);
+        let e = parse_attrs(list[0].1);
+        assert_eq!(attr_str(&e, NFTA_EXPR_NAME), Some("fib".into()));
+        let d = parse_attrs(attr(&e, NFTA_EXPR_DATA).unwrap());
+        assert_eq!(attr_be32(&d, NFTA_FIB_DREG), Some(NFT_REG_1));
+        assert_eq!(
+            attr_be32(&d, NFTA_FIB_RESULT),
+            Some(NFT_FIB_RESULT_ADDRTYPE)
+        );
+        assert_eq!(attr_be32(&d, NFTA_FIB_FLAGS), Some(NFTA_FIB_F_DADDR));
     }
 
     #[test]
