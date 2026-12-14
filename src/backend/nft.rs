@@ -362,7 +362,7 @@ pub struct ChainCounters {
 /// Read the counters of every `p<port>` chain in the portguard table.
 pub fn read_counters() -> Result<std::collections::BTreeMap<u16, ChainCounters>> {
     let fd = nl::open_with_timeout(2)?;
-    let ty = (nl::NFNL_SUBSYS_NFTABLES as u16) << 8 | nl::NFT_MSG_GETRULE;
+    let ty = ((nl::NFNL_SUBSYS_NFTABLES as u16) << 8) | nl::NFT_MSG_GETRULE;
     let attrs = Attrs::new().str(nl::NFTA_RULE_TABLE, TABLE);
     let resp = nl::request(&fd, ty, nl::NLM_F_DUMP, nl::NFPROTO_IPV4, 0, &attrs.0)?;
     let mut out = std::collections::BTreeMap::new();

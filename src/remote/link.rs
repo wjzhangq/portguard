@@ -35,7 +35,7 @@ fn push<B: Backend, S: Sys>(l: &Link, c: &Core<B, S>, op: Op) {
         .append(op, || policy_of(&c.state.config, &c.state.sampling));
     match r {
         Ok(op) => {
-            let _ = l.tx.send(ToClient::Op(op));
+            let _ = l.tx.send(ToClient::Op(Box::new(op)));
             let _ = l.tx.send(ToClient::PortsChanged);
         }
         Err(e) => tracing::error!("record local op: {e:#}"),
@@ -128,6 +128,9 @@ pub struct Remote<B: Backend, S: Sys> {
     /// Interfaces last reported, and as seen on the previous tick.
     ifaces: Vec<Interface>,
     seen_ifaces: Vec<Interface>,
+    /// Gateway MACs + Docker nets last reported / last seen (debounced).
+    topology: (Vec<String>, Vec<String>),
+    seen_topology: (Vec<String>, Vec<String>),
     /// SSH audit collector, started with the first session and kept for
     /// the daemon's lifetime.
     ssh: Option<client::SshState>,
@@ -141,9 +144,11 @@ where
     S: Sys + Send + 'static,
 {
     pub fn new(core: Shared<Core<B, S>>, dir: PathBuf) -> Self {
-        let (open, sampling_error) = {
+        let (open, sampling_error, topology) = {
             let c = core.lock().unwrap();
-            (c.open.keys().copied().collect(), c.sampling_error.clone())
+            let open = c.open.keys().copied().collect();
+            let topology = client::topology_of(&c);
+            (open, c.sampling_error.clone(), topology)
         };
         let ifaces = client::interfaces();
         Self {
@@ -157,6 +162,8 @@ where
             sampling_error,
             seen_ifaces: ifaces.clone(),
             ifaces,
+            seen_topology: topology.clone(),
+            topology,
             ssh: None,
             upgrade: Arc::new(super::upgrade::Upgrade::disabled(
                 "not enabled by the daemon",
@@ -229,14 +236,20 @@ where
     }
 
     /// Run after each `Core::tick` with its result: follow `server` config
-    /// changes and report port, apply, sampling and interface changes.
+    /// changes and report port, apply, sampling, interface and topology changes.
     pub async fn after_tick(&mut self, failed: Option<String>) {
         self.sync_server().await;
         let core = self.core.clone();
-        let (open, serr, group) = blocking(move || {
+        let (open, serr, group, topology) = blocking(move || {
             let c = core.lock().unwrap();
             let open: Vec<u16> = c.open.keys().copied().collect();
-            (open, c.sampling_error.clone(), c.state.nflog_group)
+            let topology = client::topology_of(&c);
+            (
+                open,
+                c.sampling_error.clone(),
+                c.state.nflog_group,
+                topology,
+            )
         })
         .await;
         let ifaces = blocking(client::interfaces).await;
@@ -279,6 +292,24 @@ where
                 v,
             )));
             self.ifaces = ifaces;
+        }
+        if topology != self.seen_topology {
+            self.seen_topology = topology;
+        } else if topology != self.topology {
+            let mut extra = serde_json::Map::new();
+            extra.insert(
+                "gateway_macs".into(),
+                serde_json::to_value(&topology.0).unwrap_or_default(),
+            );
+            extra.insert(
+                "docker_nets".into(),
+                serde_json::to_value(&topology.1).unwrap_or_default(),
+            );
+            send(ToClient::Event(Event {
+                event: "topology_changed".into(),
+                extra,
+            }));
+            self.topology = topology;
         }
     }
 }

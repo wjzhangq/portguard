@@ -101,7 +101,7 @@ impl Listener {
     pub fn bind(group: u16) -> Result<Self> {
         let fd = nl::open().context("open NFLOG socket")?;
         let cfg = |family: u8, res: u16, a: Attrs| {
-            let ty = NFNL_SUBSYS_ULOG << 8 | NFULNL_MSG_CONFIG;
+            let ty = (NFNL_SUBSYS_ULOG << 8) | NFULNL_MSG_CONFIG;
             nl::request(&fd, ty, 0, family, res, &a.0)
         };
         // PF_BIND is required before kernel 3.17 and harmless (or EEXIST/EBUSY) after.
@@ -170,7 +170,7 @@ impl Listener {
                     _ => return Err(anyhow::Error::from(e).context("recv NFLOG")),
                 }
             }
-            let ty = NFNL_SUBSYS_ULOG << 8 | NFULNL_MSG_PACKET;
+            let ty = (NFNL_SUBSYS_ULOG << 8) | NFULNL_MSG_PACKET;
             let events = nl::decode_msgs(&buf[..n as usize])
                 .iter()
                 .filter(|r| r.ty == ty)

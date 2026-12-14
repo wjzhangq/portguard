@@ -252,6 +252,7 @@ mod tests {
                 Protos {
                     tcp: true,
                     udp: false,
+                    binds: vec![],
                 },
             )])
         }
