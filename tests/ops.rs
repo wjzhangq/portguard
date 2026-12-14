@@ -40,6 +40,7 @@ impl Sys for FakeSys {
             Protos {
                 tcp: true,
                 udp: false,
+                binds: vec![],
             },
         )])
     }
@@ -62,7 +63,7 @@ impl Sys for FakeSys {
     fn owners(&self, port: Option<u16>) -> Vec<PortOwner> {
         self.owners
             .iter()
-            .filter(|o| port.is_none_or(|p| p == o.port))
+            .filter(|o| port.map_or(true, |p| p == o.port))
             .cloned()
             .collect()
     }
@@ -418,6 +419,7 @@ fn proc(pid: u32, comm: &str, container: Option<&str>) -> ProcInfo {
         comm: comm.into(),
         cmdline: comm.into(),
         container: container.map(Into::into),
+        start_time: chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap(),
     }
 }
 

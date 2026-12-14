@@ -123,8 +123,11 @@ async fn serve(path: PathBuf, upgrade: Arc<upgrade::Upgrade>) -> Result<i32> {
     let core: Shared = Arc::new(Mutex::new(c));
     core.lock().unwrap().tick();
     if let Some((l, _)) = nflog {
-        let access = core.lock().unwrap().access.clone();
-        start_nflog(l, samples, access, core.clone());
+        let c = core.lock().unwrap();
+        let access = c.access.clone();
+        let rule_hits = c.rule_hits.clone();
+        drop(c);
+        start_nflog(l, samples, access, rule_hits, core.clone());
     }
     if let Some(l) = conntrack_events {
         let egress = core.lock().unwrap().egress.clone();
@@ -174,6 +177,7 @@ fn start_nflog(
     listener: nflog::Listener,
     samples: Arc<Mutex<Samples>>,
     access: Arc<Mutex<AccessLog>>,
+    rule_hits: Arc<Mutex<crate::rule_hits::RuleHits>>,
     core: Shared,
 ) {
     std::thread::Builder::new()
@@ -184,6 +188,7 @@ fn start_nflog(
                     let now = chrono::Utc::now();
                     let mut s = samples.lock().unwrap();
                     let mut a = access.lock().unwrap();
+                    let mut hits = rule_hits.lock().unwrap();
                     if overruns > 0 {
                         a.add_dropped(overruns);
                     }
@@ -193,6 +198,7 @@ fn start_nflog(
                             s.record(&e, now);
                         } else {
                             a.record(&e, now);
+                            hits.record(&e, now);
                         }
                     }
                 }

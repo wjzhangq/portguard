@@ -3,10 +3,12 @@
 //! listen for new-connection events (egress detection).
 
 use anyhow::{Context, Result};
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::Ipv4Addr;
 use std::os::fd::{AsRawFd, OwnedFd};
 
 use crate::netlink::{self as nl, Attrs};
+use crate::remote::msg::SessionPort;
 
 const NFNL_SUBSYS_CTNETLINK: u16 = 1;
 const IPCTNL_MSG_CT_NEW: u16 = 0;
@@ -87,7 +89,7 @@ pub fn list() -> Result<Vec<Conn>> {
 /// All IPv4 TCP/UDP connections with their TCP state (`None` for UDP).
 pub fn list_with_state() -> Result<Vec<(Conn, Option<u8>)>> {
     let fd = nl::open_with_timeout(2)?;
-    let ty = NFNL_SUBSYS_CTNETLINK << 8 | IPCTNL_MSG_CT_GET;
+    let ty = (NFNL_SUBSYS_CTNETLINK << 8) | IPCTNL_MSG_CT_GET;
     let resp = nl::request(&fd, ty, nl::NLM_F_DUMP, nl::NFPROTO_IPV4, 0, &[])?;
     Ok(resp
         .iter()
@@ -152,7 +154,7 @@ impl EventListener {
 
 /// Decode a buffer of ctnetlink messages into new IPv4 TCP/UDP connections.
 fn parse_events(buf: &[u8]) -> Vec<Conn> {
-    let ty = NFNL_SUBSYS_CTNETLINK << 8 | IPCTNL_MSG_CT_NEW;
+    let ty = (NFNL_SUBSYS_CTNETLINK << 8) | IPCTNL_MSG_CT_NEW;
     nl::decode_msgs(buf)
         .iter()
         .filter(|r| r.ty == ty)
@@ -178,10 +180,66 @@ fn tuple_attrs(c: &Conn) -> Attrs {
     )
 }
 
+/// Summarize inbound sessions to listening ports.
+///
+/// A connection counts when its destination port is listening, the source is
+/// not a local address (loopback, `src == dst`, or `src` in `local_ips`), and
+/// the destination is one of `local_ips`. When `local_ips` is empty, no
+/// connections are counted (only zero rows for listening ports) — callers
+/// must supply host addresses for a meaningful report.
+pub fn summarize_sessions(
+    conns: &[(Conn, Option<u8>)],
+    listening: &BTreeSet<u16>,
+    local_ips: &[Ipv4Addr],
+) -> Vec<SessionPort> {
+    #[derive(Default)]
+    struct Acc {
+        tcp_established: u64,
+        udp: u64,
+        sources: BTreeSet<Ipv4Addr>,
+    }
+    let mut by_port: BTreeMap<u16, Acc> = BTreeMap::new();
+    for (c, state) in conns {
+        if local_ips.is_empty()
+            || !listening.contains(&c.dport)
+            || c.is_local()
+            || local_ips.contains(&c.src)
+            || !local_ips.contains(&c.dst)
+        {
+            continue;
+        }
+        let acc = by_port.entry(c.dport).or_default();
+        match c.proto {
+            TCP if *state == Some(TCP_ESTABLISHED) => {
+                acc.tcp_established += 1;
+                acc.sources.insert(c.src);
+            }
+            UDP => {
+                acc.udp += 1;
+                acc.sources.insert(c.src);
+            }
+            _ => {}
+        }
+    }
+    // Include listening ports with no sessions so the report is complete.
+    for &p in listening {
+        by_port.entry(p).or_default();
+    }
+    by_port
+        .into_iter()
+        .map(|(port, a)| SessionPort {
+            port,
+            tcp_established: a.tcp_established,
+            udp: a.udp,
+            sources: a.sources.len() as u64,
+        })
+        .collect()
+}
+
 /// Delete one connection. A connection that is already gone counts as deleted.
 pub fn delete(c: &Conn) -> Result<()> {
     let fd = nl::open_with_timeout(2)?;
-    let ty = NFNL_SUBSYS_CTNETLINK << 8 | IPCTNL_MSG_CT_DELETE;
+    let ty = (NFNL_SUBSYS_CTNETLINK << 8) | IPCTNL_MSG_CT_DELETE;
     match nl::request(&fd, ty, 0, nl::NFPROTO_IPV4, 0, &tuple_attrs(c).0) {
         Ok(_) => Ok(()),
         Err(e)
@@ -257,12 +315,115 @@ mod tests {
 
     #[test]
     fn events_keep_new_tcp_udp_only() {
-        let new = NFNL_SUBSYS_CTNETLINK << 8 | IPCTNL_MSG_CT_NEW;
-        let del = NFNL_SUBSYS_CTNETLINK << 8 | IPCTNL_MSG_CT_DELETE;
+        let new = (NFNL_SUBSYS_CTNETLINK << 8) | IPCTNL_MSG_CT_NEW;
+        let del = (NFNL_SUBSYS_CTNETLINK << 8) | IPCTNL_MSG_CT_DELETE;
         let mut buf = msg(new, &with_state(&out_conn(TCP), 1));
         buf.extend(msg(new, &tuple_attrs(&out_conn(UDP))));
         buf.extend(msg(new, &tuple_attrs(&out_conn(1)))); // ICMP
         buf.extend(msg(del, &tuple_attrs(&out_conn(TCP))));
         assert_eq!(parse_events(&buf), vec![out_conn(TCP), out_conn(UDP)]);
+    }
+
+    #[test]
+    fn sessions_summary_inbound() {
+        let local = Ipv4Addr::new(10, 0, 0, 1);
+        let remote = Ipv4Addr::new(203, 0, 113, 9);
+        let listening = BTreeSet::from([22, 53, 80]);
+        let conns = vec![
+            (
+                Conn {
+                    proto: TCP,
+                    src: remote,
+                    dst: local,
+                    sport: 40000,
+                    dport: 22,
+                },
+                Some(TCP_ESTABLISHED),
+            ),
+            (
+                Conn {
+                    proto: TCP,
+                    src: Ipv4Addr::new(198, 51, 100, 1),
+                    dst: local,
+                    sport: 40001,
+                    dport: 22,
+                },
+                Some(TCP_ESTABLISHED),
+            ),
+            (
+                Conn {
+                    proto: TCP,
+                    src: remote,
+                    dst: local,
+                    sport: 40002,
+                    dport: 22,
+                },
+                Some(1), // SYN_SENT — ignored
+            ),
+            (
+                Conn {
+                    proto: UDP,
+                    src: remote,
+                    dst: local,
+                    sport: 53000,
+                    dport: 53,
+                },
+                None,
+            ),
+            (
+                Conn {
+                    proto: TCP,
+                    src: local,
+                    dst: remote,
+                    sport: 50000,
+                    dport: 443,
+                },
+                Some(TCP_ESTABLISHED),
+            ), // outbound — ignored
+        ];
+        let v = summarize_sessions(&conns, &listening, &[local]);
+        assert_eq!(v.len(), 3);
+        assert_eq!((v[0].port, v[0].tcp_established, v[0].sources), (22, 2, 2));
+        assert_eq!((v[1].port, v[1].udp, v[1].sources), (53, 1, 1));
+        assert_eq!(
+            (v[2].port, v[2].tcp_established, v[2].udp, v[2].sources),
+            (80, 0, 0, 0)
+        );
+    }
+
+    #[test]
+    fn sessions_exclude_host_to_host_and_empty_local() {
+        let local = Ipv4Addr::new(10, 0, 0, 1);
+        let other_local = Ipv4Addr::new(10, 0, 0, 2);
+        let remote = Ipv4Addr::new(203, 0, 113, 9);
+        let listening = BTreeSet::from([80]);
+        let conns = vec![
+            (
+                Conn {
+                    proto: TCP,
+                    src: other_local,
+                    dst: local,
+                    sport: 40000,
+                    dport: 80,
+                },
+                Some(TCP_ESTABLISHED),
+            ),
+            (
+                Conn {
+                    proto: TCP,
+                    src: remote,
+                    dst: local,
+                    sport: 40001,
+                    dport: 80,
+                },
+                Some(TCP_ESTABLISHED),
+            ),
+        ];
+        let locals = [local, other_local];
+        let v = summarize_sessions(&conns, &listening, &locals);
+        assert_eq!((v[0].tcp_established, v[0].sources), (1, 1));
+
+        let empty = summarize_sessions(&conns, &listening, &[]);
+        assert_eq!((empty[0].tcp_established, empty[0].sources), (0, 0));
     }
 }

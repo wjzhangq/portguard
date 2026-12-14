@@ -70,7 +70,12 @@ pub fn new_id() -> String {
         let n = Utc::now().timestamp_nanos_opt().unwrap_or_default() as u128;
         b = (n ^ ((std::process::id() as u128) << 64)).to_le_bytes();
     }
-    b.iter().map(|x| format!("{x:02x}")).collect()
+    let mut out = String::with_capacity(32);
+    for x in b {
+        use std::fmt::Write;
+        let _ = write!(out, "{x:02x}");
+    }
+    out
 }
 
 /// Random value in `0..n` (for backoff jitter).
@@ -110,7 +115,15 @@ pub struct Capabilities {
     #[serde(default)]
     pub access_events: bool,
     #[serde(default)]
+    pub samples_events: bool,
+    #[serde(default)]
+    pub sessions_report: bool,
+    #[serde(default)]
     pub egress_events: bool,
+    #[serde(default)]
+    pub egress_summary: bool,
+    #[serde(default)]
+    pub sampling_health: bool,
     #[serde(default)]
     pub upgrade: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -128,6 +141,12 @@ pub struct Hello {
     pub mac: String,
     pub client_ip: String,
     pub interfaces: Vec<Interface>,
+    /// Detected + configured default-gateway MACs (lowercase, colon-separated).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gateway_macs: Vec<String>,
+    /// Detected Docker bridge subnets as `a.b.c.d/len` strings.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub docker_nets: Vec<String>,
     pub machine_id: String,
     pub boot_id: String,
     pub kernel: String,
@@ -239,6 +258,28 @@ pub struct AccessEvents {
 
 /// Max events in one `access_events` message.
 pub const MAX_ACCESS_EVENTS: usize = 1000;
+
+/// One monitor-sample delta within a stats interval (protocol.md).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SampleEvent {
+    pub port: u16,
+    pub ip: std::net::Ipv4Addr,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mac: Option<Mac>,
+    pub count: u64,
+    pub blacklisted: u64,
+    pub first_seen: DateTime<Utc>,
+    pub last_seen: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SamplesEvents {
+    pub dropped: u64,
+    pub events: Vec<SampleEvent>,
+}
+
+/// Max events in one `samples_events` message.
+pub const MAX_SAMPLES_EVENTS: usize = 1000;
 
 /// One outbound anomaly alert on the wire: `{seq, kind, dst, dport,
 /// count | duration, procs?, ts}`. `procs` is set only for `long_conn`.
@@ -638,6 +679,9 @@ pub struct PortReportRow {
     pub mac_only: bool,
     pub whitelist: usize,
     pub blacklist: usize,
+    /// Non-loopback IPv4 bind addresses (`0.0.0.0` = all interfaces).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub binds: Vec<Ipv4Addr>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sampling: Option<SampleState>,
     /// When the daemon first saw the port listening; absent when closed.
@@ -651,11 +695,68 @@ pub struct PortReportRow {
     pub last_access_ip: Option<Ipv4Addr>,
 }
 
+/// One whitelist rule hit in `stats_report`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RuleHitRow {
+    pub port: u16,
+    pub kind: String,
+    pub target: crate::proto::Target,
+    pub last_hit: DateTime<Utc>,
+}
+
 /// Stats report sent periodically.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StatsReport {
     pub boot_id: String,
     pub stats: Vec<StatRow>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rule_hits: Vec<RuleHitRow>,
+}
+
+/// Inbound session summary for one listening port.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionPort {
+    pub port: u16,
+    pub tcp_established: u64,
+    pub udp: u64,
+    /// Distinct source IPs among counted connections.
+    pub sources: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionsReport {
+    pub ports: Vec<SessionPort>,
+}
+
+/// Per-destination-port row in `egress_summary` (top N by activity).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EgressDport {
+    pub dport: u16,
+    pub new_tcp: u64,
+    pub new_udp: u64,
+    pub established: u64,
+}
+
+/// Outbound traffic summary since the previous drain.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EgressSummary {
+    pub interval_secs: u64,
+    pub new_tcp: u64,
+    pub new_udp: u64,
+    pub established: u64,
+    pub by_dport: Vec<EgressDport>,
+}
+
+/// NFLOG / access-log health for one stats interval.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SamplingHealth {
+    pub available: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nflog_group: Option<u16>,
+    pub access_rate: u32,
+    pub access_events_enabled: bool,
+    /// NFLOG socket overruns since the previous report.
+    pub overruns: u64,
 }
 
 /// An event from the daemon.
@@ -703,6 +804,8 @@ mod tests {
             mac: "00:16:3e:01:02:03".into(),
             client_ip: "10.0.0.5".into(),
             interfaces: vec![],
+            gateway_macs: vec!["00:00:5e:00:01:01".into()],
+            docker_nets: vec!["172.17.0.0/16".into()],
             machine_id: "m".into(),
             boot_id: "b".into(),
             kernel: "k".into(),

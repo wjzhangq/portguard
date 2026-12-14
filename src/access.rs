@@ -39,6 +39,9 @@ pub struct AccessLog {
     live: bool,
     /// New keys rejected / NFLOG overruns since the last drain.
     dropped: u64,
+    /// NFLOG socket overruns only (via [`AccessLog::add_dropped`]), for
+    /// `sampling_health`; independent of key-eviction increments to `dropped`.
+    overruns: u64,
     ports: BTreeMap<u16, HashMap<Key, Agg>>,
     /// Latest logged access per port (any kind, including monitor samples).
     last: BTreeMap<u16, (DateTime<Utc>, Ipv4Addr)>,
@@ -63,6 +66,7 @@ impl AccessLog {
             ignored_nets: Vec::new(),
             live: false,
             dropped: 0,
+            overruns: 0,
             ports: BTreeMap::new(),
             last: BTreeMap::new(),
         }
@@ -104,17 +108,29 @@ impl AccessLog {
         self.live
     }
 
-    /// Drop all events and the dropped counter.
+    /// Drop all events and the access-events dropped counter. Overruns for
+    /// `sampling_health` are left for [`AccessLog::take_overruns`].
     pub fn clear(&mut self) {
         self.dropped = 0;
         self.ports.clear();
     }
 
     /// Count NFLOG socket overruns (or other unattributed losses).
+    /// `overruns` always advances; `dropped` (for `access_events`) only
+    /// while a remote session is live.
     pub fn add_dropped(&mut self, n: u64) {
-        if self.live && n > 0 {
+        if n == 0 {
+            return;
+        }
+        self.overruns = self.overruns.saturating_add(n);
+        if self.live {
             self.dropped = self.dropped.saturating_add(n);
         }
+    }
+
+    /// Drain NFLOG overrun count since the last call (for `sampling_health`).
+    pub fn take_overruns(&mut self) -> u64 {
+        std::mem::take(&mut self.overruns)
     }
 
     /// Count one event. No-op while disconnected, when `max_per_port` is 0,
