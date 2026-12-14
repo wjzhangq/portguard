@@ -426,6 +426,8 @@ pgctl blacklist ls PORT         # 额外显示 EXPIRES 列
 - 白名单、黑名单用 nftables set 存放（IP 用 `flags interval` 支持 CIDR，MAC 用 `ether_addr` 类型），增删条目只更新 set 元素，不重建链。
 - 黑名单 TTL 使用 set 元素的 `timeout`，由内核自动过期。
 - 本机访问按 `iif lo` 放行（见 4.3）。
+- 基础链挂在 `prerouting` 钩子，优先级 -150（`mangle`）：晚于 conntrack（-200），早于 nat 表的 DNAT（`dstnat`，-100）。Docker `-p 宿主机端口:容器端口` 发布的端口在 DNAT 之前按**宿主机端口**判定，与本机进程监听的端口使用同一套模式和名单、同一组计数器。
+- `fib daddr type unicast accept`：目的地址经路由转发到其他主机的流量不属于本机入站，直接放过，不影响本机作为路由器转发的流量。目的地址是本机（含广播）的流量才按端口判定。
 
 ```nft
 table ip portguard {
@@ -433,9 +435,10 @@ table ip portguard {
     set p3306_allow_mac { type ether_addr; }
     set p22_block_ip    { type ipv4_addr; flags interval, timeout; }
 
-    chain input {
-        type filter hook input priority filter; policy accept;
+    chain prerouting {
+        type filter hook prerouting priority mangle; policy accept;
         iif lo accept
+        fib daddr type unicast accept
         ct state established,related accept
         ct state new tcp dport vmap { 22 : jump p22, 80 : jump p80, 3306 : jump p3306 }
     }
@@ -545,6 +548,8 @@ table ip portguard {
 - 仅支持 Linux
 - 二层网段限制：跨路由器访问时 MAC 识别不准确
 - 仅支持 IPv4：如果主机启用了 IPv6，受管端口可以通过 IPv6 绕过管控。需要管控的主机应关闭 IPv6，或另行配置 IPv6 防火墙
+- Docker 发布端口：默认的 docker-proxy 会在宿主机监听发布端口，端口自动成为受管端口。Docker 以 `userland-proxy: false` 运行时宿主机没有监听，发布端口必须写进 `ports` 才受管控，否则即使 `default_mode: deny` 也不拦截
+- 外部访问 Docker 发布端口的流量在 DNAT 前判定（见 7.1）；只拦截发往本机地址的流量，直接访问容器 IP（经本机转发）不受管控
 
 ### 9.4 权限要求
 

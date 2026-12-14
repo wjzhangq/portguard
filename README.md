@@ -65,8 +65,9 @@ pgctl ──Unix socket──▶ portguard 守护进程（src/daemon.rs、src/op
 
 ```
 table ip portguard
-  chain input（hook input，priority 0，policy accept）
+  chain prerouting（hook prerouting，priority -150，policy accept）
     iif lo accept
+    fib daddr type unicast accept                    # 转发到其他主机的流量不管
     ct state established,related accept
     tcp/udp dport <端口> ct state new jump p<端口>    # 每个受管端口两条
   chain p<端口>
@@ -86,7 +87,8 @@ table ip portguard
 - 记录规则不带判定，限速未命中时报文继续走后面的判定规则，采样不影响放行/拒绝。
 - `access_rate` 是**每条**访问日志规则各自的上限（默认 5 包/秒），不是全局总上限；`0` 关闭访问事件。与 `sample.rate` 的 `0` = 不限速不同。
 
-- 受管端口 = 配置中的端口 ∪ `protected_ports` ∪ 当前监听端口。
+- 基础链挂在 prerouting（优先级 -150），早于 nat 表的 DNAT（-100）。Docker `-p` 发布的端口按宿主机端口判定，DNAT 到容器之前就会被拦截；只挂 input 时这类流量走 FORWARD，不经过 portguard。
+- 受管端口 = 配置中的端口 ∪ `protected_ports` ∪ 当前监听端口。Docker 以 `userland-proxy: false` 运行时宿主机上没有监听，发布端口需要写进 `ports` 才受管。
 - IP 集合为 interval set，支持 CIDR；黑名单集合带 timeout 标志，过期由内核完成。
 - 每条判定规则都带计数器，用于流量统计。
 
