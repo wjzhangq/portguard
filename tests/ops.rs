@@ -63,7 +63,7 @@ impl Sys for FakeSys {
     fn owners(&self, port: Option<u16>) -> Vec<PortOwner> {
         self.owners
             .iter()
-            .filter(|o| port.map_or(true, |p| p == o.port))
+            .filter(|o| port.is_none_or(|p| p == o.port))
             .cloned()
             .collect()
     }

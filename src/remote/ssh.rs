@@ -234,7 +234,7 @@ impl SshLog {
                 match serde_json::from_str::<SshEvent>(&line) {
                     Ok(e)
                         if e.seq > state.acked_seq
-                            && events.back().map_or(true, |b: &SshEvent| e.seq > b.seq) =>
+                            && events.back().is_none_or(|b: &SshEvent| e.seq > b.seq) =>
                     {
                         events.push_back(e)
                     }

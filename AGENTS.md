@@ -36,7 +36,7 @@ cargo fmt --all             # 提交前格式化
 cargo clippy --all-targets  # 提交前检查
 ```
 
-- 最低 Rust 版本为 1.75（`Cargo.toml` 的 `rust-version`），不要使用更新版本才有的语法或 API。
+- 最低 Rust 版本为 1.85（`Cargo.toml` 的 `rust-version`），不要使用更新版本才有的语法或 API。
 - 静态构建：`cargo build --release --target x86_64-unknown-linux-musl`（链接参数在 `.cargo/config.toml`）。
 - `tests/kernel.rs` 会修改真实的 nftables 状态，默认跳过。只能在隔离的网络命名空间中运行：
   `PORTGUARD_NETNS_TEST=1 unshare -n cargo test --test kernel -- --nocapture`

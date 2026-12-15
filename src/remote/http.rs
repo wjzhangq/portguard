@@ -75,20 +75,99 @@ fn normalize_host(h: &str) -> String {
         .to_ascii_lowercase()
 }
 
-/// rustls config with the bundled webpki roots (same as the WebSocket client).
-fn tls_config() -> Result<Arc<rustls::ClientConfig>> {
+/// Where an upgrade download may come from; derived from `server`.
+#[derive(Clone, Debug, Default)]
+pub struct Source {
+    /// Host of `server.url`; every hop must use it.
+    pub host: String,
+    /// Accept `http://` (the session itself is `ws://`).
+    pub allow_http: bool,
+    /// `server.insecure`: skip certificate verification.
+    pub insecure: bool,
+}
+
+impl Source {
+    pub fn new(server: &crate::types::ServerConfig) -> Self {
+        Source {
+            host: host_of(&server.url).unwrap_or_default(),
+            allow_http: server.url.to_ascii_lowercase().starts_with("ws://"),
+            insecure: server.insecure,
+        }
+    }
+}
+
+/// Certificate verifier for `server.insecure: true`: accepts any
+/// certificate but still checks handshake signatures.
+#[derive(Debug)]
+struct NoVerify(Arc<rustls::crypto::CryptoProvider>);
+
+impl rustls::client::danger::ServerCertVerifier for NoVerify {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &rustls::pki_types::CertificateDer<'_>,
+        _intermediates: &[rustls::pki_types::CertificateDer<'_>],
+        _server_name: &rustls::pki_types::ServerName<'_>,
+        _ocsp: &[u8],
+        _now: rustls::pki_types::UnixTime,
+    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        Ok(rustls::client::danger::ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &self.0.signature_verification_algorithms,
+        )
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &self.0.signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.0.signature_verification_algorithms.supported_schemes()
+    }
+}
+
+/// rustls client config: the bundled webpki roots (same as the WebSocket
+/// client), or no certificate verification when `insecure`.
+pub(super) fn tls_config(insecure: bool) -> Result<Arc<rustls::ClientConfig>> {
+    // ring is the only provider built in; same one tokio-tungstenite uses.
     #[allow(deprecated)]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let mut roots = rustls::RootCertStore::empty();
-    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    let cfg = rustls::ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()?
-        .with_root_certificates(roots)
-        .with_no_client_auth();
+    let builder = rustls::ClientConfig::builder_with_provider(provider.clone())
+        .with_safe_default_protocol_versions()?;
+    let cfg = if insecure {
+        builder
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(NoVerify(provider)))
+            .with_no_client_auth()
+    } else {
+        let mut roots = rustls::RootCertStore::empty();
+        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        builder.with_root_certificates(roots).with_no_client_auth()
+    };
     Ok(Arc::new(cfg))
 }
 
-async fn open(u: &Url) -> Result<Box<dyn Conn>> {
+async fn open(u: &Url, insecure: bool) -> Result<Box<dyn Conn>> {
     let host = u.host.trim_start_matches('[').trim_end_matches(']');
     let tcp = TcpStream::connect((host, u.port))
         .await
@@ -98,36 +177,35 @@ async fn open(u: &Url) -> Result<Box<dyn Conn>> {
     }
     let name = rustls::pki_types::ServerName::try_from(host.to_string())
         .map_err(|_| anyhow!("invalid host name {host}"))?;
-    let tls = TlsConnector::from(tls_config()?)
+    let tls = TlsConnector::from(tls_config(insecure)?)
         .connect(name, tcp)
         .await
         .context("TLS handshake")?;
     Ok(Box::new(tls))
 }
 
-/// Download `url`, rejecting `http://` unless `allow_http` (session over `ws://`)
-/// and any hop whose host is not `host` (the `server.url` host).
-/// Returns the byte count. Streams via `hasher` and writes to `dest`;
-/// `progress(bytes, total)` is called as the body arrives.
+/// Download `url`, rejecting `http://` unless `src.allow_http` and any hop
+/// whose host is not `src.host`. Returns the byte count. Streams via `hasher`
+/// and writes to `dest`; `progress(bytes, total)` is called as the body arrives.
 pub async fn download<W: Write>(
     url: &str,
     expected_size: u64,
     mut dest: W,
     hasher: &mut sha2::Sha256,
-    allow_http: bool,
-    host: &str,
+    src: &Source,
     progress: &mut (dyn FnMut(u64, u64) + Send),
 ) -> Result<u64> {
+    let host = src.host.as_str();
     let mut url = url.to_string();
     for redirect_count in 0..=MAX_REDIRECTS {
         let u = parse_url(&url)?;
-        if !u.https && !allow_http {
+        if !u.https && !src.allow_http {
             bail!("http:// not allowed; use https://");
         }
         if normalize_host(&u.host) != host {
             bail!("host {} does not match server host {host}", u.host);
         }
-        let mut conn = open(&u).await?;
+        let mut conn = open(&u, src.insecure).await?;
         conn.write_all(
             format!(
                 "GET {} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
@@ -242,4 +320,99 @@ async fn read_body<W: Write>(
         bail!("body larger than Content-Length {expected}");
     }
     Ok(total)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rustls::pki_types::pem::PemObject;
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+    use tokio::net::TcpListener;
+
+    const BODY: &[u8] = b"new portguard binary";
+
+    /// HTTPS server on 127.0.0.1 with a self-signed certificate that serves
+    /// `BODY` once. The task ends when the client goes away.
+    async fn self_signed_server() -> (u16, tokio::task::JoinHandle<()>) {
+        let cert =
+            CertificateDer::from_pem_slice(include_bytes!("../../tests/fixtures/self-signed.crt"))
+                .unwrap();
+        let key =
+            PrivateKeyDer::from_pem_slice(include_bytes!("../../tests/fixtures/self-signed.key"))
+                .unwrap();
+        #[allow(deprecated)]
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let cfg = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert], key)
+            .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(cfg));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let task = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let Ok(mut tls) = acceptor.accept(tcp).await else {
+                return;
+            };
+            let mut buf = vec![0u8; 1024];
+            let _ = tls.read(&mut buf).await.unwrap();
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                BODY.len()
+            );
+            tls.write_all(head.as_bytes()).await.unwrap();
+            tls.write_all(BODY).await.unwrap();
+            let _ = tls.shutdown().await;
+        });
+        (port, task)
+    }
+
+    async fn fetch(port: u16, insecure: bool) -> Result<Vec<u8>> {
+        let src = Source {
+            host: "127.0.0.1".into(),
+            allow_http: false,
+            insecure,
+        };
+        let mut out = Vec::new();
+        let mut hasher = sha2::Sha256::new();
+        download(
+            &format!("https://127.0.0.1:{port}/pg"),
+            BODY.len() as u64,
+            &mut out,
+            &mut hasher,
+            &src,
+            &mut |_, _| {},
+        )
+        .await?;
+        Ok(out)
+    }
+
+    #[tokio::test]
+    async fn self_signed_certificate_is_rejected_by_default() {
+        let (port, task) = self_signed_server().await;
+        let err = fetch(port, false).await.unwrap_err();
+        assert!(format!("{err:#}").contains("TLS handshake"), "{err:#}");
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn insecure_accepts_self_signed_certificate() {
+        let (port, task) = self_signed_server().await;
+        assert_eq!(fetch(port, true).await.unwrap(), BODY);
+        task.await.unwrap();
+    }
+
+    #[test]
+    fn source_follows_server_config() {
+        let server = crate::types::ServerConfig {
+            url: "wss://PG.example.com:8443/ws".into(),
+            insecure: true,
+        };
+        let src = Source::new(&server);
+        assert_eq!(src.host, "pg.example.com");
+        assert!(!src.allow_http);
+        assert!(src.insecure);
+    }
 }

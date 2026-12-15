@@ -73,7 +73,7 @@ fn regular_chain(name: &str) -> Msg {
 }
 
 fn lo_index() -> u32 {
-    let i = unsafe { libc::if_nametoindex(b"lo\0".as_ptr() as *const libc::c_char) };
+    let i = unsafe { libc::if_nametoindex(c"lo".as_ptr()) };
     if i == 0 {
         1
     } else {

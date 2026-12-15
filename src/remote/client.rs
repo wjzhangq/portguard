@@ -118,70 +118,12 @@ pub fn backoff(attempt: u32, cap_secs: u64) -> Duration {
     Duration::from_millis(half + msg::random_below(delay_ms - half + 1))
 }
 
-/// Certificate verifier for `server.insecure: true`: accepts any
-/// certificate but still checks handshake signatures.
-#[derive(Debug)]
-struct NoVerify(Arc<rustls::crypto::CryptoProvider>);
-
-impl rustls::client::danger::ServerCertVerifier for NoVerify {
-    fn verify_server_cert(
-        &self,
-        _end_entity: &rustls::pki_types::CertificateDer<'_>,
-        _intermediates: &[rustls::pki_types::CertificateDer<'_>],
-        _server_name: &rustls::pki_types::ServerName<'_>,
-        _ocsp: &[u8],
-        _now: rustls::pki_types::UnixTime,
-    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
-        Ok(rustls::client::danger::ServerCertVerified::assertion())
-    }
-
-    fn verify_tls12_signature(
-        &self,
-        message: &[u8],
-        cert: &rustls::pki_types::CertificateDer<'_>,
-        dss: &rustls::DigitallySignedStruct,
-    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls12_signature(
-            message,
-            cert,
-            dss,
-            &self.0.signature_verification_algorithms,
-        )
-    }
-
-    fn verify_tls13_signature(
-        &self,
-        message: &[u8],
-        cert: &rustls::pki_types::CertificateDer<'_>,
-        dss: &rustls::DigitallySignedStruct,
-    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls13_signature(
-            message,
-            cert,
-            dss,
-            &self.0.signature_verification_algorithms,
-        )
-    }
-
-    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        self.0.signature_verification_algorithms.supported_schemes()
-    }
-}
-
 /// TLS connector: `None` lets tokio-tungstenite use the bundled webpki roots.
 fn connector(server: &ServerConfig) -> Result<Option<Connector>> {
     if !server.insecure || server.url.to_ascii_lowercase().starts_with("ws://") {
         return Ok(None);
     }
-    // ring is the only provider built in; same one tokio-tungstenite uses.
-    #[allow(deprecated)]
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let cfg = rustls::ClientConfig::builder_with_provider(provider.clone())
-        .with_safe_default_protocol_versions()?
-        .dangerous()
-        .with_custom_certificate_verifier(Arc::new(NoVerify(provider)))
-        .with_no_client_auth();
-    Ok(Some(Connector::Rustls(Arc::new(cfg))))
+    Ok(Some(Connector::Rustls(super::http::tls_config(true)?)))
 }
 
 /// Why a connection attempt or session ended.
@@ -317,9 +259,8 @@ struct Sess<B: Backend, S: Sys> {
     /// (port, last_access_at) pairs of the last `ports_report`.
     access_last: AccessKey,
     upgrade: Arc<super::upgrade::Upgrade>,
-    allow_http: bool,
-    /// Host of `server.url`; upgrade downloads must come from it.
-    server_host: String,
+    /// Where upgrade downloads may come from.
+    download: super::http::Source,
 }
 
 /// Per-port last access (time, source) of a report, for change detection.
@@ -767,7 +708,7 @@ where
                     .await;
             }
         };
-        let r = match self.upgrade.begin(args, self.allow_http, &self.server_host) {
+        let r = match self.upgrade.begin(args, &self.download) {
             Ok(id) => CmdResult {
                 ok: true,
                 revision: self.store.lock().unwrap().state.revision,
@@ -1076,7 +1017,12 @@ where
                             })
                             .collect();
                         blocking(move || {
-                            core.lock().unwrap().rule_hits.lock().unwrap().merge(put_back)
+                            core.lock()
+                                .unwrap()
+                                .rule_hits
+                                .lock()
+                                .unwrap()
+                                .merge(put_back)
                         })
                         .await;
                     }
@@ -1379,8 +1325,7 @@ async fn run<B, S>(
     B: Backend + Send + 'static,
     S: Sys + Send + 'static,
 {
-    let allow_http = server.url.to_ascii_lowercase().starts_with("ws://");
-    let server_host = super::http::host_of(&server.url).unwrap_or_default();
+    let download = super::http::Source::new(&server);
     let mut attempt: u32 = 0;
     let mut egress_sent: u64 = 0;
     loop {
@@ -1403,8 +1348,7 @@ async fn run<B, S>(
                     procs_last: None,
                     access_last: Vec::new(),
                     upgrade: upgrade.clone(),
-                    allow_http,
-                    server_host: server_host.clone(),
+                    download: download.clone(),
                 };
                 let r = async {
                     s.hello().await?;

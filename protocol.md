@@ -1282,7 +1282,7 @@ NFLOG / 访问日志健康度，每次 `stats_report` 之后发送（`capabiliti
 | `upgrade_id` | 必填。服务端分配的任务 ID。此后每条升级事件都原样带回       |
 | `version`    | 必填。新版本号，等于新二进制 `portguard --version` 打印的 `portguard <version>` 中的 `<version>`，也等于新进程 `hello.agent_version` |
 | `arch`       | 必填。`amd64` 或 `arm64`，必须等于本机编译架构，也就是本进程 `hello.arch` |
-| `url`        | 必填。下载地址。会话是 `wss://` 时必须是 `https://`；会话是 `ws://` 时才接受 `http://`。主机必须与 `server.url` 的主机相同 |
+| `url`        | 必填。下载地址。会话是 `wss://` 时必须是 `https://`；会话是 `ws://` 时才接受 `http://`。主机必须与 `server.url` 的主机相同。客户端配置了 `server.insecure: true` 时，`https://` 下载不校验证书 |
 | `sha256`     | 必填。文件的 SHA-256，64 位十六进制，大小写都接受            |
 | `size`       | 必填。文件字节数，1 到 64 MiB，必须等于 HTTP `Content-Length` |
 | `force`      | 可选，默认 `false`。只表示允许重新安装与当前 `agent_version` 相同的版本。不能跳过架构检查，也不能让 `capabilities.upgrade` 为 `false` 的进程执行升级 |
