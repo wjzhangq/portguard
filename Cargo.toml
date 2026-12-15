@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2021"
 description = "nftables-based IPv4 inbound port access control daemon (portguard) and CLI (pgctl)"
 license = "MIT"
-rust-version = "1.75"
+rust-version = "1.85"
 
 [lib]
 name = "portguard"
