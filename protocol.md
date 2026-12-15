@@ -1282,7 +1282,7 @@ NFLOG / 访问日志健康度，每次 `stats_report` 之后发送（`capabiliti
 | `upgrade_id` | 必填。服务端分配的任务 ID。此后每条升级事件都原样带回       |
 | `version`    | 必填。新版本号，等于新二进制 `portguard --version` 打印的 `portguard <version>` 中的 `<version>`，也等于新进程 `hello.agent_version` |
 | `arch`       | 必填。`amd64` 或 `arm64`，必须等于本机编译架构，也就是本进程 `hello.arch` |
-| `url`        | 必填。下载地址。会话是 `wss://` 时必须是 `https://`；会话是 `ws://` 时才接受 `http://`。主机必须与 `server.url` 的主机相同。客户端配置了 `server.insecure: true` 时，`https://` 下载不校验证书 |
+| `url`        | 必填。下载地址，`http://` 或 `https://` 都可以，不再因会话是 `wss://` 而拒绝 `http://`。主机必须与 `server.url` 的主机相同。`https://` 在 TCP 连接或 TLS 握手失败、且尚未收到正文时，客户端会把同一路径改成 `http://` 再试一次（未写端口时 443 改为 80，写了端口则沿用）。客户端配置了 `server.insecure: true` 时，`https://` 下载不校验证书 |
 | `sha256`     | 必填。文件的 SHA-256，64 位十六进制，大小写都接受            |
 | `size`       | 必填。文件字节数，1 到 64 MiB，必须等于 HTTP `Content-Length` |
 | `force`      | 可选，默认 `false`。只表示允许重新安装与当前 `agent_version` 相同的版本。不能跳过架构检查，也不能让 `capabilities.upgrade` 为 `false` 的进程执行升级 |
@@ -1315,7 +1315,7 @@ NFLOG / 访问日志健康度，每次 `stats_report` 之后发送（`capabiliti
 
 | `stage`    | 客户端做什么                                                 |
 | ---------- | ------------------------------------------------------------ |
-| `download` | 下载到 `<可执行文件>.new`。最多跟随 3 次重定向，每一次都重新检查协议和主机。只接受 HTTP 200 和 `Content-Length`，不接受分块传输。整个下载最长 300 秒 |
+| `download` | 下载到 `<可执行文件>.new`。最多跟随 3 次重定向，每一次都重新检查主机，`http://` 和 `https://` 都允许。`https://` 连接或 TLS 握手失败、且尚未写入正文时，再试一次 `http://`。只接受 HTTP 200 和 `Content-Length`，不接受分块传输。整个下载（含这一次降级）最长 300 秒 |
 | `verify`   | 字节数等于 `size`，SHA-256 等于 `sha256`。否则删除 `.new`    |
 | `selftest` | 给 `.new` 加上执行权限，运行 `<文件> --version`，标准输出必须是 `portguard <version>`（版本号与 `args.version` 一致）。超过 10 秒或进程起不来则失败。架构不对的 ELF 会在这里失败 |
 | `install`  | 把当前二进制硬链接为 `<可执行文件>.old`（跨文件系统时复制），写入 `<状态目录>/upgrade.json`，再把 `.new` 原子重命名为可执行文件 |

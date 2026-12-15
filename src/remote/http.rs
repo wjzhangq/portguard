@@ -80,8 +80,6 @@ fn normalize_host(h: &str) -> String {
 pub struct Source {
     /// Host of `server.url`; every hop must use it.
     pub host: String,
-    /// Accept `http://` (the session itself is `ws://`).
-    pub allow_http: bool,
     /// `server.insecure`: skip certificate verification.
     pub insecure: bool,
 }
@@ -90,7 +88,6 @@ impl Source {
     pub fn new(server: &crate::types::ServerConfig) -> Self {
         Source {
             host: host_of(&server.url).unwrap_or_default(),
-            allow_http: server.url.to_ascii_lowercase().starts_with("ws://"),
             insecure: server.insecure,
         }
     }
@@ -184,10 +181,83 @@ async fn open(u: &Url, insecure: bool) -> Result<Box<dyn Conn>> {
     Ok(Box::new(tls))
 }
 
-/// Download `url`, rejecting `http://` unless `src.allow_http` and any hop
-/// whose host is not `src.host`. Returns the byte count. Streams via `hasher`
-/// and writes to `dest`; `progress(bytes, total)` is called as the body arrives.
+/// `https://` rewritten to `http://`. Implicit port 443 becomes 80; an
+/// explicit port is kept. `None` when `url` is not https.
+fn http_downgrade(url: &str) -> Option<String> {
+    let u = parse_url(url).ok()?;
+    if !u.https {
+        return None;
+    }
+    let port = if u.port == 443 { 80 } else { u.port };
+    Some(format!("http://{}:{port}{}", u.host, u.path))
+}
+
+/// Connect or TLS failures are worth one plain-HTTP retry. Policy errors
+/// (wrong host, bad redirect) are not.
+fn transport_failure(err: &anyhow::Error) -> bool {
+    let s = format!("{err:#}");
+    s.contains("connect to ") || s.contains("TLS handshake")
+}
+
+struct TrackWrite<W> {
+    inner: W,
+    written: u64,
+}
+
+impl<W: Write> Write for TrackWrite<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let n = self.inner.write(buf)?;
+        self.written += n as u64;
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+/// Download `url`. `http://` and `https://` are both allowed; every hop's
+/// host must be `src.host`. An `https://` URL that fails before any body
+/// bytes (TCP connect or TLS handshake) is retried once over `http://`.
+/// Returns the byte count. Streams via `hasher` and writes to `dest`;
+/// `progress(bytes, total)` is called as the body arrives.
 pub async fn download<W: Write>(
+    url: &str,
+    expected_size: u64,
+    dest: W,
+    hasher: &mut sha2::Sha256,
+    src: &Source,
+    progress: &mut (dyn FnMut(u64, u64) + Send),
+) -> Result<u64> {
+    let mut tracked = TrackWrite {
+        inner: dest,
+        written: 0,
+    };
+    let first = download_once(url, expected_size, &mut tracked, hasher, src, progress).await;
+    let written = tracked.written;
+    match first {
+        Ok(n) => Ok(n),
+        Err(e) if written == 0 && transport_failure(&e) => {
+            let Some(fallback) = http_downgrade(url) else {
+                return Err(e);
+            };
+            tracing::warn!("https download failed ({e:#}); retrying over http");
+            download_once(
+                &fallback,
+                expected_size,
+                &mut tracked.inner,
+                hasher,
+                src,
+                progress,
+            )
+            .await
+            .with_context(|| format!("https download failed: {e:#}"))
+        }
+        Err(e) => Err(e),
+    }
+}
+
+async fn download_once<W: Write>(
     url: &str,
     expected_size: u64,
     mut dest: W,
@@ -199,9 +269,6 @@ pub async fn download<W: Write>(
     let mut url = url.to_string();
     for redirect_count in 0..=MAX_REDIRECTS {
         let u = parse_url(&url)?;
-        if !u.https && !src.allow_http {
-            bail!("http:// not allowed; use https://");
-        }
         if normalize_host(&u.host) != host {
             bail!("host {} does not match server host {host}", u.host);
         }
@@ -372,7 +439,6 @@ mod tests {
     async fn fetch(port: u16, insecure: bool) -> Result<Vec<u8>> {
         let src = Source {
             host: "127.0.0.1".into(),
-            allow_http: false,
             insecure,
         };
         let mut out = Vec::new();
@@ -412,7 +478,114 @@ mod tests {
         };
         let src = Source::new(&server);
         assert_eq!(src.host, "pg.example.com");
-        assert!(!src.allow_http);
         assert!(src.insecure);
+    }
+
+    #[test]
+    fn http_downgrade_rewrites_scheme_and_default_port() {
+        assert_eq!(
+            http_downgrade("https://pg.example.com/a/b?t=1").unwrap(),
+            "http://pg.example.com:80/a/b?t=1"
+        );
+        assert_eq!(
+            http_downgrade("https://pg.example.com:8443/a").unwrap(),
+            "http://pg.example.com:8443/a"
+        );
+        assert!(http_downgrade("http://pg.example.com/a").is_none());
+    }
+
+    async fn plain_http_server(conns: usize) -> (u16, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let task = tokio::spawn(async move {
+            for _ in 0..conns {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 1024];
+                let n = match stream.read(&mut buf).await {
+                    Ok(n) => n,
+                    Err(_) => continue,
+                };
+                if !buf[..n].starts_with(b"GET ") {
+                    continue;
+                }
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    BODY.len()
+                );
+                stream.write_all(head.as_bytes()).await.unwrap();
+                stream.write_all(BODY).await.unwrap();
+                return;
+            }
+            panic!("no HTTP GET arrived");
+        });
+        (port, task)
+    }
+
+    #[tokio::test]
+    async fn http_url_downloads_when_session_is_wss() {
+        let (port, task) = plain_http_server(1).await;
+        let src = Source::new(&crate::types::ServerConfig {
+            url: format!("wss://127.0.0.1:{port}/ws"),
+            insecure: false,
+        });
+        let mut out = Vec::new();
+        let mut hasher = sha2::Sha256::new();
+        download(
+            &format!("http://127.0.0.1:{port}/pg"),
+            BODY.len() as u64,
+            &mut out,
+            &mut hasher,
+            &src,
+            &mut |_, _| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(out, BODY);
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn https_download_falls_back_to_http() {
+        // First connection is a TLS ClientHello; the next GET is plain HTTP.
+        let (port, task) = plain_http_server(2).await;
+        let src = Source {
+            host: "127.0.0.1".into(),
+            insecure: false,
+        };
+        let mut out = Vec::new();
+        let mut hasher = sha2::Sha256::new();
+        download(
+            &format!("https://127.0.0.1:{port}/pg"),
+            BODY.len() as u64,
+            &mut out,
+            &mut hasher,
+            &src,
+            &mut |_, _| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(out, BODY);
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn host_mismatch_is_not_retried_over_http() {
+        let src = Source {
+            host: "pg.example.com".into(),
+            insecure: false,
+        };
+        let err = download(
+            "https://127.0.0.1:9/pg",
+            1,
+            &mut Vec::new(),
+            &mut sha2::Sha256::new(),
+            &src,
+            &mut |_, _| {},
+        )
+        .await
+        .unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("does not match"), "{msg}");
+        assert!(!msg.to_ascii_lowercase().contains("http://"), "{msg}");
     }
 }

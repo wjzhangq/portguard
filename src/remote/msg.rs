@@ -431,14 +431,9 @@ pub struct UpgradeArgs {
 }
 
 impl UpgradeArgs {
-    /// Check fields; `allow_http` when the session itself is `ws://`.
-    /// `server_host` is the host of `server.url`; the download must use it.
-    pub fn validate(
-        &self,
-        allow_http: bool,
-        max_size: u64,
-        server_host: &str,
-    ) -> Result<(), String> {
+    /// Check fields. `server_host` is the host of `server.url`; the download
+    /// must use it. Both `https://` and `http://` are accepted.
+    pub fn validate(&self, max_size: u64, server_host: &str) -> Result<(), String> {
         if self.upgrade_id.trim().is_empty() {
             return Err("upgrade_id must not be empty".into());
         }
@@ -446,12 +441,8 @@ impl UpgradeArgs {
             return Err("version must not be empty".into());
         }
         let lower = self.url.to_ascii_lowercase();
-        if !(lower.starts_with("https://") || (allow_http && lower.starts_with("http://"))) {
-            return Err(if allow_http {
-                "url must use https:// or http://".into()
-            } else {
-                "url must use https://".into()
-            });
+        if !(lower.starts_with("https://") || lower.starts_with("http://")) {
+            return Err("url must use http:// or https://".into());
         }
         let host = super::http::host_of(&self.url).map_err(|e| format!("url: {e:#}"))?;
         if host != server_host {
@@ -856,7 +847,7 @@ mod tests {
             serde_json::from_value(upgrade_args(serde_json::json!({"future": 1}))).unwrap();
         assert_eq!(a.upgrade_id, "upg_1");
         assert!(!a.force);
-        assert!(a.validate(false, 100, "pg.example.com").is_ok());
+        assert!(a.validate(100, "pg.example.com").is_ok());
     }
 
     #[test]
@@ -866,7 +857,7 @@ mod tests {
         assert!(serde_json::from_value::<UpgradeArgs>(v).is_err());
         let a: UpgradeArgs =
             serde_json::from_value(upgrade_args(serde_json::json!({"upgrade_id": " "}))).unwrap();
-        assert!(a.validate(false, 100, "pg.example.com").is_err());
+        assert!(a.validate(100, "pg.example.com").is_err());
     }
 
     #[test]
@@ -875,15 +866,20 @@ mod tests {
             serde_json::json!({"url": "https://PG.example.com:8443/x"}),
         ))
         .unwrap();
-        assert!(a.validate(false, 100, "pg.example.com").is_ok());
-        let e = a.validate(false, 100, "other.example.com").unwrap_err();
+        assert!(a.validate(100, "pg.example.com").is_ok());
+        let e = a.validate(100, "other.example.com").unwrap_err();
         assert!(e.contains("does not match"), "{e}");
         let a: UpgradeArgs = serde_json::from_value(upgrade_args(
             serde_json::json!({"url": "http://pg.example.com/x"}),
         ))
         .unwrap();
-        assert!(a.validate(false, 100, "pg.example.com").is_err());
-        assert!(a.validate(true, 100, "pg.example.com").is_ok());
+        assert!(a.validate(100, "pg.example.com").is_ok());
+        let a: UpgradeArgs = serde_json::from_value(upgrade_args(
+            serde_json::json!({"url": "ftp://pg.example.com/x"}),
+        ))
+        .unwrap();
+        let e = a.validate(100, "pg.example.com").unwrap_err();
+        assert_eq!(e, "url must use http:// or https://");
     }
 
     #[test]
