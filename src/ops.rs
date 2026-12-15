@@ -941,7 +941,7 @@ impl<B: Backend, S: Sys> Core<B, S> {
         Ok(plan
             .ports
             .iter()
-            .filter(|(p, _)| port.map_or(true, |x| x == **p))
+            .filter(|(p, _)| port.is_none_or(|x| x == **p))
             .map(|(&p, pp)| {
                 let (a, d, b) = stat_of(pp.mode, live.get(&p).copied().unwrap_or_default());
                 let base = self.stats_base.get(&p).copied().unwrap_or_default();

@@ -121,9 +121,8 @@ impl Plan {
     pub fn without_expired(&self, now: DateTime<Utc>) -> Plan {
         let mut p = self.clone();
         for pp in p.ports.values_mut() {
-            pp.ips.retain(|_, e| e.expires_at.map_or(true, |t| t > now));
-            pp.macs
-                .retain(|_, e| e.expires_at.map_or(true, |t| t > now));
+            pp.ips.retain(|_, e| e.expires_at.is_none_or(|t| t > now));
+            pp.macs.retain(|_, e| e.expires_at.is_none_or(|t| t > now));
         }
         p
     }
