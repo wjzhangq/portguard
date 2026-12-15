@@ -12,6 +12,10 @@ use tokio_rustls::TlsConnector;
 
 const MAX_REDIRECTS: usize = 3;
 const MAX_HEADER_SIZE: usize = 16 * 1024;
+/// Bound the handshake so a peer that accepts TCP and then speaks only HTTP
+/// fails the attempt and the download can retry over plain HTTP. The outer
+/// download budget is 300s; without this, that peer waits out the whole budget.
+const TLS_HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 trait Conn: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> Conn for T {}
@@ -174,22 +178,38 @@ async fn open(u: &Url, insecure: bool) -> Result<Box<dyn Conn>> {
     }
     let name = rustls::pki_types::ServerName::try_from(host.to_string())
         .map_err(|_| anyhow!("invalid host name {host}"))?;
-    let tls = TlsConnector::from(tls_config(insecure)?)
-        .connect(name, tcp)
-        .await
-        .context("TLS handshake")?;
+    let connector = TlsConnector::from(tls_config(insecure)?);
+    let tls = match tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, connector.connect(name, tcp)).await
+    {
+        Err(_) => bail!("TLS handshake timed out after {TLS_HANDSHAKE_TIMEOUT:?}"),
+        Ok(r) => r.context("TLS handshake")?,
+    };
     Ok(Box::new(tls))
 }
 
-/// `https://` rewritten to `http://`. Implicit port 443 becomes 80; an
-/// explicit port is kept. `None` when `url` is not https.
+/// `https://` rewritten to `http://`. An omitted port becomes 80; a port
+/// written in the URL, including `:443`, is kept. `None` when `url` is not https.
 fn http_downgrade(url: &str) -> Option<String> {
     let u = parse_url(url).ok()?;
     if !u.https {
         return None;
     }
-    let port = if u.port == 443 { 80 } else { u.port };
+    let port = if port_is_explicit(url) { u.port } else { 80 };
     Some(format!("http://{}:{port}{}", u.host, u.path))
+}
+
+/// Whether the authority includes a port. `parse_url` stores 443 for both
+/// `https://host` and `https://host:443`.
+fn port_is_explicit(url: &str) -> bool {
+    let Some((_, rest)) = url.split_once("://") else {
+        return false;
+    };
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..end];
+    if let Some((_, tail)) = authority.split_once(']') {
+        return tail.starts_with(':');
+    }
+    authority.contains(':')
 }
 
 /// Connect or TLS failures are worth one plain-HTTP retry. Policy errors
@@ -491,6 +511,10 @@ mod tests {
             http_downgrade("https://pg.example.com:8443/a").unwrap(),
             "http://pg.example.com:8443/a"
         );
+        assert_eq!(
+            http_downgrade("https://pg.example.com:443/a").unwrap(),
+            "http://pg.example.com:443/a"
+        );
         assert!(http_downgrade("http://pg.example.com/a").is_none());
     }
 
@@ -564,6 +588,50 @@ mod tests {
         )
         .await
         .unwrap();
+        assert_eq!(out, BODY);
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn stalled_tls_handshake_falls_back_to_http() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let task = tokio::spawn(async move {
+            // Accept and hold the TLS socket. A plain HTTP server does this
+            // while it waits for a request that the ClientHello never finishes.
+            let (hold, _) = listener.accept().await.unwrap();
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 1024];
+            let n = stream.read(&mut buf).await.unwrap();
+            assert!(buf[..n].starts_with(b"GET "));
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                BODY.len()
+            );
+            stream.write_all(head.as_bytes()).await.unwrap();
+            stream.write_all(BODY).await.unwrap();
+            drop(hold);
+        });
+        let src = Source {
+            host: "127.0.0.1".into(),
+            insecure: false,
+        };
+        let mut out = Vec::new();
+        let mut hasher = sha2::Sha256::new();
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            download(
+                &format!("https://127.0.0.1:{port}/pg"),
+                BODY.len() as u64,
+                &mut out,
+                &mut hasher,
+                &src,
+                &mut |_, _| {},
+            ),
+        )
+        .await;
+        let n = result.expect("handshake stall consumed the download budget");
+        assert_eq!(n.unwrap(), BODY.len() as u64);
         assert_eq!(out, BODY);
         task.await.unwrap();
     }
