@@ -519,7 +519,7 @@ impl Upgrade {
                 ),
             ));
         }
-        args.validate(src.allow_http, MAX_SIZE, &src.host)
+        args.validate(MAX_SIZE, &src.host)
             .map_err(|e| ErrorObj::new(ErrorCode::InvalidArgument, e))?;
         if !args.force && args.version == VERSION {
             return Err(ErrorObj::new(
