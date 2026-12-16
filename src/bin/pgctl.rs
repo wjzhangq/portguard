@@ -40,6 +40,8 @@ enum Cmd {
         #[arg(long, default_value_t = 100)]
         limit: usize,
     },
+    /// Host CPU, memory, disk, network and GPU snapshot
+    Metrics,
     /// Processes by name (PID, start time, container)
     ProcFind {
         /// Exact process names (comm or argv0 basename)
@@ -221,6 +223,7 @@ fn request(cmd: Cmd) -> Result<Request> {
         Cmd::Procs { port } => Request::Procs { port },
         Cmd::Egress { limit } => Request::Egress { limit: Some(limit) },
         Cmd::ProcFind { names } => Request::ProcFind { names },
+        Cmd::Metrics => Request::Metrics,
         Cmd::Reload => Request::Reload,
         Cmd::Config(ConfigCmd::Get { port }) => Request::ConfigGet { port },
         Cmd::Config(ConfigCmd::SetMode {
@@ -311,6 +314,150 @@ fn rule_rows(kind: ListKind, rules: &[RuleRow]) {
         })
         .collect();
     table(&head, rows);
+}
+
+fn bytes(n: u64) -> String {
+    const U: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
+    let mut v = n as f64;
+    let mut i = 0;
+    while v >= 1024.0 && i + 1 < U.len() {
+        v /= 1024.0;
+        i += 1;
+    }
+    if i == 0 {
+        format!("{n} B")
+    } else {
+        format!("{v:.1} {}", U[i])
+    }
+}
+
+fn opt_rate(n: Option<u64>) -> String {
+    n.map(|b| format!("{}/s", bytes(b)))
+        .unwrap_or_else(|| "-".into())
+}
+
+fn print_metrics(m: &portguard::metrics::Report) {
+    let usage = m
+        .cpu
+        .usage
+        .map(|u| format!("{:.1}%", u * 100.0))
+        .unwrap_or_else(|| "-".into());
+    println!(
+        "collected {}  boot {}",
+        time(m.collected_at),
+        m.boot_id.as_deref().unwrap_or("-")
+    );
+    println!(
+        "cpu  load {:.2} {:.2} {:.2}  usage {usage}",
+        m.cpu.load1, m.cpu.load5, m.cpu.load15
+    );
+    println!(
+        "memory  {} available / {}",
+        bytes(m.memory.available_bytes),
+        bytes(m.memory.total_bytes)
+    );
+    println!(
+        "swap  {} free / {}",
+        bytes(m.swap.free_bytes),
+        bytes(m.swap.total_bytes)
+    );
+    println!(
+        "disks  {} hardware  read {}  write {}",
+        bytes(m.disks.hardware_bytes),
+        opt_rate(m.disks.read_bps),
+        opt_rate(m.disks.write_bps)
+    );
+    if !m.disks.filesystems.is_empty() {
+        let rows = m
+            .disks
+            .filesystems
+            .iter()
+            .map(|f| {
+                vec![
+                    f.mount.clone(),
+                    f.fstype.clone(),
+                    f.dev.clone(),
+                    bytes(f.size_bytes),
+                    bytes(f.used_bytes),
+                    bytes(f.avail_bytes),
+                ]
+            })
+            .collect();
+        table(&["MOUNT", "FSTYPE", "DEV", "SIZE", "USED", "AVAIL"], rows);
+    }
+    if !m.disks.block_devices.is_empty() {
+        let rows = m
+            .disks
+            .block_devices
+            .iter()
+            .map(|d| vec![d.name.clone(), bytes(d.size_bytes)])
+            .collect();
+        table(&["DISK", "SIZE"], rows);
+    }
+    println!(
+        "network  rx {} ({})  tx {} ({})  today rx {} tx {} ({})",
+        bytes(m.network.rx_bytes),
+        opt_rate(m.network.rx_bps),
+        bytes(m.network.tx_bytes),
+        opt_rate(m.network.tx_bps),
+        bytes(m.network.rx_bytes_today),
+        bytes(m.network.tx_bytes_today),
+        m.network.day
+    );
+    if !m.network.nics.is_empty() {
+        let rows = m
+            .network
+            .nics
+            .iter()
+            .map(|n| {
+                vec![
+                    n.name.clone(),
+                    bytes(n.rx_bytes),
+                    opt_rate(n.rx_bps),
+                    bytes(n.tx_bytes),
+                    opt_rate(n.tx_bps),
+                ]
+            })
+            .collect();
+        table(&["NIC", "RX", "RX/S", "TX", "TX/S"], rows);
+    }
+    if !m.gpus.is_empty() {
+        let rows = m
+            .gpus
+            .iter()
+            .map(|g| {
+                let power = g
+                    .power_watts
+                    .map(|w| format!("{w:.1} W"))
+                    .unwrap_or_else(|| "-".into());
+                let limit = g
+                    .power_limit_watts
+                    .map(|w| format!("{w:.0} W"))
+                    .unwrap_or_else(|| "-".into());
+                vec![
+                    g.vendor.clone(),
+                    g.index.to_string(),
+                    g.name.clone(),
+                    bytes(g.mem_used_bytes),
+                    bytes(g.mem_total_bytes),
+                    power,
+                    limit,
+                ]
+            })
+            .collect();
+        table(
+            &[
+                "VENDOR",
+                "INDEX",
+                "NAME",
+                "MEM USED",
+                "MEM TOTAL",
+                "POWER",
+                "LIMIT",
+            ],
+            rows,
+        );
+    }
 }
 
 fn print(data: Data) {
@@ -539,6 +686,7 @@ fn print(data: Data) {
                 rows,
             );
         }
+        Data::Metrics(m) => print_metrics(&m),
         Data::ProcFind { results } => {
             let mut rows = vec![];
             for r in results {

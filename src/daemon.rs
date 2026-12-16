@@ -24,7 +24,7 @@ use crate::nflog;
 use crate::ops::{Caller, Core, RealSys};
 use crate::plan::DEFAULT_NFLOG_GROUP;
 use crate::procfs;
-use crate::proto::{Level, Request, Response, MAX_REQUEST};
+use crate::proto::{Data, Level, Request, Response, MAX_REQUEST};
 use crate::remote::link::{self, Remote, SharedLink};
 use crate::remote::store::DEFAULT_DIR;
 use crate::remote::upgrade::{self, EXIT_UPGRADE};
@@ -77,10 +77,10 @@ pub fn run(path: &Path) -> Result<i32> {
         .worker_threads(2)
         .enable_all()
         .build()?
-        .block_on(serve(path.to_path_buf(), upgrade))
+        .block_on(serve(path.to_path_buf(), upgrade, upgrade_state_dir))
 }
 
-async fn serve(path: PathBuf, upgrade: Arc<upgrade::Upgrade>) -> Result<i32> {
+async fn serve(path: PathBuf, upgrade: Arc<upgrade::Upgrade>, state_dir: PathBuf) -> Result<i32> {
     for a in procfs::global_ipv6() {
         tracing::warn!("global IPv6 address {a}: IPv6 traffic is not filtered by portguard");
     }
@@ -110,6 +110,7 @@ async fn serve(path: PathBuf, upgrade: Arc<upgrade::Upgrade>) -> Result<i32> {
     )));
     let socket = PathBuf::from(&state.config.socket);
     let mut c = Core::new(state, RealSys, samples.clone());
+    c.metrics = Arc::new(Mutex::new(crate::metrics::Sampler::open(&state_dir)));
     c.sampling_error = sampling_error;
     c.egress.lock().unwrap().set_local_ips(procfs::local_ipv4());
     let conntrack_events = match conntrack::EventListener::bind() {
@@ -550,6 +551,13 @@ async fn client(
             let mut c = core.lock().unwrap();
             if c.state.config.read_group != rg || c.state.config.admin_group != ag {
                 continue;
+            }
+            // GPU probes and statvfs must not hold the Core lock.
+            if matches!(req, Request::Metrics) {
+                let sampler = c.metrics.clone();
+                drop(c);
+                let report = sampler.lock().unwrap().collect();
+                return Response::ok(Some(Data::Metrics(report)), vec![]);
             }
             let resp = c.handle(&Caller { uid, user: user.clone(), level, remote: false }, req.clone());
             link::record(&link, &c, &user, &req, &resp);

@@ -116,6 +116,8 @@ pub enum Request {
     ProcFind {
         names: Vec<String>,
     },
+    /// Host CPU, memory, disk, network and GPU snapshot.
+    Metrics,
 }
 
 impl Request {
@@ -132,6 +134,7 @@ impl Request {
                 | Request::Procs { .. }
                 | Request::Egress { .. }
                 | Request::ProcFind { .. }
+                | Request::Metrics
         )
     }
 
@@ -156,7 +159,8 @@ impl Request {
             | Request::Whoami
             | Request::Reload
             | Request::Egress { .. }
-            | Request::ProcFind { .. } => None,
+            | Request::ProcFind { .. }
+            | Request::Metrics => None,
         }
     }
 }
@@ -266,6 +270,8 @@ pub enum Data {
     ProcFind {
         results: Vec<ProcFindResult>,
     },
+    /// Host snapshot. Same fields as `metrics_report.data` (protocol.md 7.12).
+    Metrics(crate::metrics::Report),
 }
 
 /// Processes matching one `proc_find` name.
