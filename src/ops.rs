@@ -119,6 +119,8 @@ pub struct Core<B: Backend, S: Sys> {
     expiry_blocked: Option<String>,
     /// Egress anomaly detector.
     pub egress: Arc<Mutex<crate::egress::Detector>>,
+    /// Host metrics sampler shared by pgctl and the remote session.
+    pub metrics: Arc<Mutex<crate::metrics::Sampler>>,
 }
 
 fn stat_of(mode: Mode, c: ChainCounters) -> Stat {
@@ -266,6 +268,7 @@ impl<B: Backend, S: Sys> Core<B, S> {
             stats_base: BTreeMap::new(),
             expiry_blocked: None,
             egress,
+            metrics: Arc::new(Mutex::new(crate::metrics::Sampler::ephemeral())),
         }
     }
 
@@ -556,6 +559,12 @@ impl<B: Backend, S: Sys> Core<B, S> {
                 let results = self.sys.find_procs(&unique);
                 Response::ok(Some(Data::ProcFind { results }), vec![])
             }
+            // `pgctl metrics` is answered in the daemon, after the Core lock
+            // is dropped. This arm covers a caller that is not holding it.
+            Request::Metrics => match crate::metrics::collect_isolated(&self.metrics) {
+                Some(report) => Response::ok(Some(Data::Metrics(report)), vec![]),
+                None => Response::err("metrics collection failed"),
+            },
             Request::Reload => {
                 let mut m = self.reload()?;
                 m.push(format!("reloaded {}", self.state.path.display()));

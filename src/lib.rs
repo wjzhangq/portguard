@@ -11,6 +11,7 @@ pub mod conntrack;
 pub mod daemon;
 pub mod egress;
 pub mod install;
+pub mod metrics;
 pub mod netlink;
 pub mod nflog;
 pub mod ops;

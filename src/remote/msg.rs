@@ -174,6 +174,10 @@ pub struct Welcome {
     pub acked_seq: u64,
     #[serde(default = "default_stats_interval")]
     pub stats_interval_secs: u64,
+    /// Host metrics push interval. `0` means do not send `metrics_report`.
+    /// Only 0, 300 and 3600 are meaningful; anything else is ignored.
+    #[serde(default)]
+    pub metrics_interval_secs: u64,
     #[serde(default)]
     pub snapshot_required: bool,
     #[serde(default)]
@@ -513,6 +517,7 @@ const REMOTE_CMDS: &[&str] = &[
     "procs",
     "egress",
     "proc_find",
+    "metrics",
 ];
 
 /// Remote commands this client accepts, as listed in `hello.commands`:
@@ -520,9 +525,22 @@ const REMOTE_CMDS: &[&str] = &[
 pub fn supported_commands() -> Vec<String> {
     REMOTE_CMDS
         .iter()
-        .chain(["upgrade"].iter())
+        .chain(["metrics_interval", "upgrade"].iter())
         .map(|s| s.to_string())
         .collect()
+}
+
+/// `metrics_interval` args. Only 0, 300 and 3600 are accepted.
+pub fn metrics_interval(args: &Value) -> Result<u64, ErrorObj> {
+    let bad = || ErrorObj::new(ErrorCode::InvalidArgument, "secs must be 0, 300, or 3600");
+    let Some(secs) = args.get("secs").and_then(Value::as_u64) else {
+        return Err(bad());
+    };
+    if matches!(secs, 0 | 300 | 3600) {
+        Ok(secs)
+    } else {
+        Err(bad())
+    }
 }
 
 /// Commands with `force` / `keep_established` flags that default to false.
@@ -776,8 +794,13 @@ mod tests {
         let w: Welcome =
             serde_json::from_value(serde_json::json!({"protocol": 1, "ssh_acked_seq": 7})).unwrap();
         assert_eq!(
-            (w.ssh_acked_seq, w.acked_seq, w.stats_interval_secs),
-            (7, 0, 60)
+            (
+                w.ssh_acked_seq,
+                w.acked_seq,
+                w.stats_interval_secs,
+                w.metrics_interval_secs
+            ),
+            (7, 0, 60, 0)
         );
         let p: Pending =
             serde_json::from_value(serde_json::json!({"client_id": "agt_1", "status": "pending"}))
@@ -946,7 +969,44 @@ mod tests {
         }
         assert!(c.iter().any(|x| x == "upgrade"));
         assert!(c.iter().any(|x| x == "proc_find"));
+        assert!(c.iter().any(|x| x == "metrics"));
+        assert!(c.iter().any(|x| x == "metrics_interval"));
         assert!(!c.iter().any(|x| x == "whoami" || x == "reload"));
+    }
+
+    #[test]
+    fn metrics_interval_values() {
+        assert_eq!(
+            metrics_interval(&serde_json::json!({"secs": 300})).unwrap(),
+            300
+        );
+        assert_eq!(
+            metrics_interval(&serde_json::json!({"secs": 0})).unwrap(),
+            0
+        );
+        assert_eq!(
+            metrics_interval(&serde_json::json!({"secs": 60}))
+                .unwrap_err()
+                .code,
+            ErrorCode::InvalidArgument
+        );
+        assert_eq!(
+            metrics_interval(&serde_json::json!({})).unwrap_err().code,
+            ErrorCode::InvalidArgument
+        );
+    }
+
+    #[test]
+    fn decode_cmd_metrics() {
+        let cmd = CmdData {
+            cmd: "metrics".into(),
+            revision: None,
+            operator: None,
+            args: Value::Null,
+        };
+        let (req, _) = decode_cmd(&cmd).unwrap();
+        assert!(matches!(req, Request::Metrics));
+        assert!(!req.is_admin());
     }
 
     #[test]
