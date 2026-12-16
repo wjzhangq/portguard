@@ -1,8 +1,13 @@
 //! Host metrics for `metrics_report` (protocol.md 7.12).
 //!
 //! Counters are differenced against the previous sample kept in memory.
-//! Collection never sleeps. The per-day network baseline is stored on disk
-//! so a daemon restart keeps counting the same local day.
+//! Collection never sleeps to compute a rate. The per-day network baseline
+//! is stored on disk so a daemon restart keeps counting the same local day.
+//!
+//! A failed snapshot is disposable. [`collect_isolated`] catches a panic
+//! without poisoning the sampler, and [`collect_wait`] gives up after
+//! [`COLLECT_TIMEOUT`] so a stuck read cannot block the caller. The
+//! in-flight snapshot keeps the lock until it finishes; later calls skip.
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -12,8 +17,10 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex, TryLockError};
 use std::time::{Duration, Instant};
 
 /// Filesystems, block devices and NICs sent in one snapshot.
@@ -172,6 +179,12 @@ enum ToolOut {
     Ok(String),
 }
 
+/// How long a caller waits for one snapshot. GPU probes are capped at 3s
+/// each; a stuck filesystem can block longer than that inside the kernel.
+/// After this the caller moves on. The in-flight snapshot keeps the sampler
+/// lock, so the next call skips until it finishes.
+pub const COLLECT_TIMEOUT: Duration = Duration::from_secs(12);
+
 /// Previous counters plus the on-disk day baseline.
 pub struct Sampler {
     proc: PathBuf,
@@ -185,6 +198,81 @@ pub struct Sampler {
     fs_override: Option<BTreeMap<String, FsStat>>,
     /// Tests pin the delta window so byte rates do not depend on wall time.
     elapsed_override: Option<Duration>,
+    /// Next `collect` panics once. Tests only.
+    #[cfg(test)]
+    panic_next: bool,
+    /// Next `collect` sleeps once while holding the sampler lock. Tests only.
+    #[cfg(test)]
+    pause: Option<Duration>,
+}
+
+/// One snapshot that cannot take the caller down with it.
+///
+/// `None` means a collection is already running, or this one panicked.
+/// A panic is caught while the lock is held, so the mutex stays usable
+/// and the next call can collect again. This does not time out: a stuck
+/// `statvfs` returns only when the kernel call does. Callers that must
+/// stay responsive use [`collect_wait`] or their own deadline.
+pub fn collect_isolated(sampler: &Mutex<Sampler>) -> Option<Report> {
+    let mut guard = match sampler.try_lock() {
+        Ok(guard) => guard,
+        Err(TryLockError::WouldBlock) => {
+            tracing::warn!("metrics collection already in progress, skipping");
+            return None;
+        }
+        Err(TryLockError::Poisoned(poisoned)) => {
+            tracing::warn!("metrics sampler recovered after a panic");
+            poisoned.into_inner()
+        }
+    };
+    match catch_unwind(AssertUnwindSafe(|| guard.collect())) {
+        Ok(report) => Some(report),
+        Err(payload) => {
+            tracing::error!("metrics collection panicked: {}", panic_message(&payload));
+            None
+        }
+    }
+}
+
+/// Wait up to `limit` for one snapshot.
+///
+/// The caller returns when the snapshot is ready or the wait expires.
+/// A snapshot that is still running after the deadline keeps the sampler
+/// lock and is left to finish; later calls skip until it does.
+pub fn collect_wait(sampler: &Arc<Mutex<Sampler>>, limit: Duration) -> Option<Report> {
+    let sampler = Arc::clone(sampler);
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    if std::thread::Builder::new()
+        .name("portguard-metrics".into())
+        .spawn(move || {
+            let _ = tx.send(collect_isolated(&sampler));
+        })
+        .is_err()
+    {
+        tracing::warn!("failed to start metrics collection thread");
+        return None;
+    }
+    match rx.recv_timeout(limit) {
+        Ok(report) => report,
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            tracing::warn!("metrics collection timed out");
+            None
+        }
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            tracing::warn!("metrics collection ended without a snapshot");
+            None
+        }
+    }
+}
+
+fn panic_message(payload: &Box<dyn std::any::Any + Send>) -> String {
+    if let Some(msg) = payload.downcast_ref::<&str>() {
+        (*msg).to_string()
+    } else if let Some(msg) = payload.downcast_ref::<String>() {
+        msg.clone()
+    } else {
+        "unknown panic".to_string()
+    }
 }
 
 impl Sampler {
@@ -200,6 +288,10 @@ impl Sampler {
             probe_gpu: true,
             fs_override: None,
             elapsed_override: None,
+            #[cfg(test)]
+            panic_next: false,
+            #[cfg(test)]
+            pause: None,
         }
     }
 
@@ -216,11 +308,25 @@ impl Sampler {
             probe_gpu: false,
             fs_override: None,
             elapsed_override: None,
+            #[cfg(test)]
+            panic_next: false,
+            #[cfg(test)]
+            pause: None,
         }
     }
 
     /// Read one snapshot and remember the counters for the next delta.
     pub fn collect(&mut self) -> Report {
+        #[cfg(test)]
+        {
+            if self.panic_next {
+                self.panic_next = false;
+                panic!("metrics test panic");
+            }
+            if let Some(pause) = self.pause.take() {
+                std::thread::sleep(pause);
+            }
+        }
         let at = Instant::now();
         let elapsed = self.elapsed_override.unwrap_or_else(|| {
             self.prev
@@ -291,7 +397,8 @@ impl Sampler {
         let boot = read_text(&self.proc.join("sys/kernel/random/boot_id"));
         let boot = boot.trim().to_string();
         let day = self.day_override.clone().unwrap_or_else(local_day);
-        let (rx_bytes_today, tx_bytes_today) = self.today(&boot, &day, rx, tx);
+        let (rx_bytes_today, tx_bytes_today) =
+            self.today(&boot, &day, rx, tx, prev.map(|p| (p.rx, p.tx)));
 
         let gpus = if self.probe_gpu {
             probe_gpus()
@@ -390,15 +497,29 @@ impl Sampler {
 
     /// Bytes since the saved baseline. Resets the baseline when the boot,
     /// the local day, or a shrinking counter says the old one is stale.
-    fn today(&mut self, boot: &str, day: &str, rx: u64, tx: u64) -> (u64, u64) {
+    ///
+    /// `prev` is the previous aggregate. A NIC that disappears can pull the
+    /// total down while it is still above the morning baseline; that still
+    /// restarts the day from the current counters.
+    fn today(
+        &mut self,
+        boot: &str,
+        day: &str,
+        rx: u64,
+        tx: u64,
+        prev: Option<(u64, u64)>,
+    ) -> (u64, u64) {
         if self.day.is_none() {
             if let Some(path) = &self.day_path {
                 self.day = load_day(path);
             }
         }
+        let shrunk = prev.is_some_and(|(prev_rx, prev_tx)| rx < prev_rx || tx < prev_tx);
         let stale = match &self.day {
             None => true,
-            Some(d) => d.boot_id != boot || d.day != day || rx < d.rx_base || tx < d.tx_base,
+            Some(d) => {
+                d.boot_id != boot || d.day != day || rx < d.rx_base || tx < d.tx_base || shrunk
+            }
         };
         if stale {
             let base = DayBase {
@@ -412,7 +533,10 @@ impl Sampler {
             }
             self.day = Some(base);
         }
-        let base = self.day.as_ref().expect("baseline was just set");
+        let Some(base) = self.day.as_ref() else {
+            tracing::warn!("metrics day baseline missing; today's counters stay at 0");
+            return (0, 0);
+        };
         (
             rx.saturating_sub(base.rx_base),
             tx.saturating_sub(base.tx_base),
@@ -952,7 +1076,7 @@ fn gpu_index(v: &Value) -> Option<u32> {
 fn vram_bytes(entry: &Value) -> Option<(u64, u64)> {
     let bag = nested(entry, &["mem_usage", "vram"]).unwrap_or(entry);
     let total = mem_field(bag, &["total_vram", "vram_total", "size"])?;
-    let used = mem_field(bag, &["used_vram", "vram_used"]).unwrap_or(0);
+    let used = mem_field(bag, &["used_vram", "vram_used"])?;
     Some((total, used))
 }
 
@@ -1128,7 +1252,7 @@ fn rocm_one(key: &str, obj: &Value, fallback: u32) -> Option<Gpu> {
         index,
         name,
         mem_total_bytes: total?,
-        mem_used_bytes: used.unwrap_or(0),
+        mem_used_bytes: used?,
         power_watts: draw,
         power_limit_watts: limit,
     })
@@ -1264,6 +1388,8 @@ mod tests {
             probe_gpu: false,
             fs_override: Some(BTreeMap::new()),
             elapsed_override: None,
+            panic_next: false,
+            pause: None,
         };
         s.fs_override.as_mut().unwrap().insert(
             "/".into(),
@@ -1545,6 +1671,38 @@ mod tests {
             empty.is_empty(),
             "valid empty amd-smi does not fall through"
         );
+
+        let missing_used = r#"[{"gpu":2,"mem_usage":{"total_vram":{"value":8192,"unit":"MB"},"used_vram":"N/A"}}]"#;
+        assert!(parse_amd(missing_used, None).unwrap().is_empty());
+        let rocm_missing = r#"{"card0":{"VRAM Total Memory (B)":"1024","VRAM Total Used Memory (B)":"N/A","Card series":"Navi"}}"#;
+        assert!(parse_rocm(rocm_missing).unwrap().is_empty());
+    }
+
+    #[test]
+    fn disappearing_nic_restarts_the_day_above_the_baseline() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = fixture(dir.path());
+        s.collect();
+        bump(dir.path());
+        s.elapsed_override = Some(Duration::from_secs(2));
+        let mid = s.collect();
+        assert_eq!(mid.network.rx_bytes_today, 2000);
+        // 1500 is still above the morning baseline (1000) but below the
+        // previous aggregate (3000), as when a NIC disappears.
+        write(
+            &dir.path().join("proc/net/dev"),
+            "  eth0: 1500 0 0 0 0 0 0 0 900 0 0 0 0 0 0 0\n",
+        );
+        let lost = s.collect();
+        assert_eq!(lost.network.rx_bytes, 1500);
+        assert_eq!(lost.network.rx_bytes_today, 0);
+        assert!(lost.network.rx_bps.is_none());
+        write(
+            &dir.path().join("proc/net/dev"),
+            "  eth0: 1600 0 0 0 0 0 0 0 900 0 0 0 0 0 0 0\n",
+        );
+        let after = s.collect();
+        assert_eq!(after.network.rx_bytes_today, 100);
     }
 
     #[test]
@@ -1582,5 +1740,47 @@ mod tests {
         assert!(r.cpu.usage.is_none());
         assert!(r.network.rx_bps.is_none());
         assert!(r.gpus.is_empty());
+    }
+
+    #[test]
+    fn collect_isolated_returns_a_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let sampler = Arc::new(Mutex::new(fixture(dir.path())));
+        let report = collect_isolated(&sampler).unwrap();
+        assert_eq!(report.network.day, "2026-12-16");
+    }
+
+    #[test]
+    fn collect_panic_does_not_poison_the_sampler() {
+        let sampler = Arc::new(Mutex::new(Sampler::ephemeral()));
+        sampler.lock().unwrap().panic_next = true;
+        assert!(collect_isolated(&sampler).is_none());
+        let again = collect_isolated(&sampler);
+        assert!(again.is_some());
+    }
+
+    #[test]
+    fn collect_skips_when_already_running() {
+        let sampler = Arc::new(Mutex::new(Sampler::ephemeral()));
+        let _held = sampler.lock().unwrap();
+        let other = Arc::clone(&sampler);
+        let skipped = std::thread::spawn(move || collect_isolated(&other))
+            .join()
+            .unwrap();
+        assert!(skipped.is_none());
+    }
+
+    #[test]
+    fn collect_wait_returns_while_a_snapshot_is_stuck() {
+        let sampler = Arc::new(Mutex::new(Sampler::ephemeral()));
+        sampler.lock().unwrap().pause = Some(Duration::from_millis(800));
+        let started = Instant::now();
+        assert!(collect_wait(&sampler, Duration::from_millis(50)).is_none());
+        assert!(
+            started.elapsed() < Duration::from_millis(400),
+            "waited {:?} for a stuck snapshot",
+            started.elapsed()
+        );
+        assert!(collect_wait(&sampler, Duration::from_millis(50)).is_none());
     }
 }

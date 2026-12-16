@@ -552,12 +552,16 @@ async fn client(
             if c.state.config.read_group != rg || c.state.config.admin_group != ag {
                 continue;
             }
-            // GPU probes and statvfs must not hold the Core lock.
+            // GPU probes and statvfs must not hold the Core lock. A stuck
+            // or panicking snapshot returns an error to this client only.
             if matches!(req, Request::Metrics) {
                 let sampler = c.metrics.clone();
                 drop(c);
-                let report = sampler.lock().unwrap().collect();
-                return Response::ok(Some(Data::Metrics(report)), vec![]);
+                return match crate::metrics::collect_wait(&sampler, crate::metrics::COLLECT_TIMEOUT)
+                {
+                    Some(report) => Response::ok(Some(Data::Metrics(report)), vec![]),
+                    None => Response::err("metrics collection failed"),
+                };
             }
             let resp = c.handle(&Caller { uid, user: user.clone(), level, remote: false }, req.clone());
             link::record(&link, &c, &user, &req, &resp);

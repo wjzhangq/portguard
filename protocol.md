@@ -1074,6 +1074,8 @@ NFLOG / 访问日志健康度，每次 `stats_report` 之后发送（`capabiliti
 
 把间隔从 0 改成非 0 只启动定时器，不立刻补发一份。
 
+采集整次失败时（读取卡住超过 12 秒，或采集过程异常退出），客户端丢掉这一次：不发送 `metrics_report`，`cmd metrics` 返回 `unavailable` 且 `result` 为 `null`。已经在跑的采集继续占着采样锁，后来的调用直接跳过，直到它结束。这种失败不断开连接，也不影响同步、策略和其他上报。读个别文件失败或 GPU 工具失败不算整次失败，能读到的字段照常填，GPU 用空数组。
+
 ## 8. 服务端指令
 
 
@@ -1523,7 +1525,7 @@ NFLOG / 访问日志健康度，每次 `stats_report` 之后发送（`capabiliti
 
 `cmd_result.result` 是 7.12 节的 `data`，并多一个 `"type": "metrics"`。其余字段与 `metrics_report.data` 相同，不能省。
 
-服务端校验通过后用它替换该客户端的最新快照。查询不重置上报定时器，也不立刻再发一份 `metrics_report`。
+服务端校验通过后用它替换该客户端的最新快照。查询不重置上报定时器，也不立刻再发一份 `metrics_report`。采集失败时 `ok` 为 `false`，`error.code` 为 `unavailable`，`result` 为 `null`，已保存的快照保持不变。
 
 **设置主动上报间隔**
 

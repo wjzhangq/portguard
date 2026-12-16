@@ -109,6 +109,30 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> 
         .expect("remote client task panicked")
 }
 
+/// One metrics snapshot that cannot fail the caller.
+///
+/// A panic, a busy sampler, or a wait past [`crate::metrics::COLLECT_TIMEOUT`]
+/// becomes `None`. The blocking task is detached on timeout, so a stuck
+/// filesystem read does not keep this future (or the session loop) alive.
+async fn collect_metrics(sampler: Shared<Sampler>) -> Option<crate::metrics::Report> {
+    match timeout(
+        crate::metrics::COLLECT_TIMEOUT,
+        tokio::task::spawn_blocking(move || crate::metrics::collect_isolated(&sampler)),
+    )
+    .await
+    {
+        Ok(Ok(report)) => report,
+        Ok(Err(e)) => {
+            tracing::error!("metrics collection task panicked: {e}");
+            None
+        }
+        Err(_) => {
+            tracing::warn!("metrics collection timed out; policy and other reports continue");
+            None
+        }
+    }
+}
+
 /// Exponential backoff with jitter (protocol.md 4.1): uniform in
 /// `[delay/2, delay]`, `delay = min(cap, 2^attempt)` seconds.
 pub fn backoff(attempt: u32, cap_secs: u64) -> Duration {
@@ -753,13 +777,27 @@ where
     }
 
     /// `cmd metrics`: one snapshot. Does not reset the report timer.
+    ///
+    /// Collection failure replies `unavailable` and leaves the session up.
+    /// The wait is bounded so a stuck read cannot block later commands.
     async fn metrics_query(&mut self, env: &Envelope) -> Result<()> {
-        let sampler = self.metrics.clone();
-        let report = blocking(move || sampler.lock().unwrap().collect()).await;
-        let r = CmdResult::from_response(
-            crate::proto::Response::ok(Some(Data::Metrics(report)), vec![]),
-            self.revision(),
-        );
+        let report = collect_metrics(self.metrics.clone()).await;
+        let r = match report {
+            Some(report) => CmdResult::from_response(
+                crate::proto::Response::ok(Some(Data::Metrics(report)), vec![]),
+                self.revision(),
+            ),
+            None => CmdResult {
+                ok: false,
+                revision: self.revision(),
+                messages: vec![],
+                error: Some(ErrorObj::new(
+                    ErrorCode::Unavailable,
+                    "metrics collection failed",
+                )),
+                result: None,
+            },
+        };
         self.send_reply(&Envelope::reply("cmd_result", &env.id, r))
             .await
     }
@@ -793,13 +831,6 @@ where
         };
         self.send_reply(&Envelope::reply("cmd_result", &env.id, r))
             .await
-    }
-
-    async fn metrics_report(&mut self) -> Result<()> {
-        let sampler = self.metrics.clone();
-        let report = blocking(move || sampler.lock().unwrap().collect()).await;
-        tracing::debug!("sending metrics_report");
-        self.send(&Envelope::new("metrics_report", &report)).await
     }
 
     /// `cmd`: run one command as a remote admin. Policy changes apply to the
@@ -1298,6 +1329,11 @@ where
         let never = std::future::pending::<()>();
         tokio::pin!(never);
         let mut deadline = Instant::now() + READ_DEADLINE;
+        // Finished snapshots arrive here. Collection runs off this loop so a
+        // stuck read cannot delay sync, cmd, or the other reports.
+        let (metrics_tx, mut metrics_rx) =
+            mpsc::unbounded_channel::<Option<crate::metrics::Report>>();
+        let mut metrics_inflight = false;
         loop {
             let ssh_due = self.ssh_due;
             let metrics_due = self.metrics_due;
@@ -1349,13 +1385,32 @@ where
                 }
                 _ = ports.tick() => self.ports_report().await?,
                 _ = procs.tick() => self.procs_report(true).await?,
+                report = metrics_rx.recv() => {
+                    metrics_inflight = false;
+                    if self.metrics_every.is_zero() {
+                        tracing::debug!("dropping metrics snapshot; reporting is disabled");
+                    } else if let Some(Some(report)) = report {
+                        tracing::debug!("sending metrics_report");
+                        self.send(&Envelope::new("metrics_report", &report)).await?;
+                    }
+                }
                 _ = sleep_until(metrics_due.unwrap_or(deadline)), if metrics_due.is_some() => {
-                    self.metrics_report().await?;
                     self.metrics_due = if self.metrics_every.is_zero() {
                         None
                     } else {
                         Some(Instant::now() + self.metrics_every)
                     };
+                    if metrics_inflight {
+                        tracing::warn!("metrics collection still running, skipping this interval");
+                    } else {
+                        metrics_inflight = true;
+                        let sampler = self.metrics.clone();
+                        let tx = metrics_tx.clone();
+                        tokio::spawn(async move {
+                            let report = collect_metrics(sampler).await;
+                            let _ = tx.send(report);
+                        });
+                    }
                 }
                 _ = async { match &ssh { Some(a) => a.notify.notified().await, None => (&mut never).await } } => {
                     self.ssh_due.get_or_insert(Instant::now() + SSH_DELAY);
